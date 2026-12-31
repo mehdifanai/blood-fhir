@@ -695,6 +695,21 @@ priv fn is_attachment_parent_seg(seg: str) -> bool {
     seg == "attachment" || seg == "presentedForm" || seg == "photo" || seg.ends_with("Attachment")
 }
 
+/// Returns `true` iff `f` is a `_`-prefixed FHIR primitive-extension sibling of a redacted/omitted PII field
+/// (e.g., `_display` on non-Coding objects, `_authorString`, `_birthDate`, `_text`, `_conclusion`, `_valueString`).
+priv fn is_pii_primitive_ext_key_raw(f: std.json.Field, is_coding_obj: bool, is_person_or_contact: bool) -> bool {
+    if f.key_raw.len() <= 1u64 || f.key_raw[0u64] != 95u8 {
+        return false
+    }
+    if f.key_eq("_display") {
+        return !is_coding_obj
+    }
+    if f.key_eq("_name") {
+        return is_person_or_contact
+    }
+    f.key_eq("_authorString") || f.key_eq("_birthDate") || f.key_eq("_text") || f.key_eq("_conclusion") || f.key_eq("_valueString") || f.key_eq("_family") || f.key_eq("_given") || f.key_eq("_prefix") || f.key_eq("_suffix") || f.key_eq("_value") || f.key_eq("_line") || f.key_eq("_city") || f.key_eq("_district") || f.key_eq("_postalCode") || f.key_eq("_url") || f.key_eq("_reference") || f.key_eq("_title") || f.key_eq("_ifNoneExist") || f.key_eq("_ifModifiedSince") || f.key_eq("_subscriberId") || f.key_eq("_serialNumber") || f.key_eq("_carrierHRF") || f.key_eq("_carrierAIDC") || f.key_eq("_fullUrl") || f.key_eq("_div")
+}
+
 /// Structural keys whose string values are protocol/terminology metadata rather than dates or free text.
 priv fn is_structural_string_key_raw(f: std.json.Field) -> bool {
     f.key_eq("resourceType") || f.key_eq("id") || f.key_eq("status") || f.key_eq("intent") || f.key_eq("type") || f.key_eq("system") || f.key_eq("code") || f.key_eq("unit") || f.key_eq("use") || f.key_eq("gender") || f.key_eq("language") || f.key_eq("version") || f.key_eq("versionId") || f.key_eq("profile") || f.key_eq("url") || f.key_eq("contentType") || f.key_eq("hash") || f.key_eq("reference") || f.key_eq("fullUrl") || f.key_eq("state") || f.key_eq("country") || f.key_eq("postalCode") || f.key_eq("mode") || f.key_eq("relation")
@@ -1303,6 +1318,14 @@ priv fn emit_deid_object(
     loop {
         let .Some(f) = iter.next_field()? else { break () }
         if ctx.depth_exceeded { break () }
+
+        // Drop `_`-prefixed primitive-extension siblings of redacted/omitted PII fields (e.g. `_display`, `_authorString`, `_birthDate`)
+        if is_pii_primitive_ext_key_raw(f, is_coding_obj, is_person_rt || is_contact_obj) {
+            let key = f.key_str()?
+            let fp = if cur_path.is_empty() { key } else { "$cur_path.$key" }
+            emit_audit(AuditEntry { path: fp, rule: "SH-01/18", category: "Primitive Extension on PII Field", original_type: kind_label(f.value.kind()?), action: "removed" })
+            continue
+        }
 
         // Human names on Patient/Person/Practitioner/RelatedPerson or inside any `contact` (including Organization.contact[0])
         if f.key_eq("name") && (is_person_rt || is_contact_obj) {

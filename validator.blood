@@ -107,18 +107,25 @@ priv fn is_conditional_fhir_reference(s: str) -> bool {
     qpos > 0u64 && qpos + 1u64 < n && b[qpos] == 63u8
 }
 
-/// Checks LOINC code format: 1-7 digits, '-', 1 check digit (e.g. `4548-4`).
+/// Checks LOINC code format: standard `1-7 digits, '-', 1 check digit` (e.g. `4548-4`)
+/// or LOINC Part code `LP<digits>-<digit>` (e.g. `LP12345-6`).
 priv fn is_valid_loinc_code(code: str) -> bool {
     let b: [u8] = code
     let n = b.len()
-    if n < 3u64 || n > 10u64 {
+    let start: u64 = 0u64
+    if n >= 5u64 && b[0u64] == 76u8 && b[1u64] == 80u8 {
+        if n > 12u64 {
+            return false
+        }
+        start = 2u64
+    } else if n < 3u64 || n > 10u64 {
         return false
     }
     let dash_pos: u64 = n - 2u64
-    if b[dash_pos] != 45u8 {
+    if dash_pos <= start || b[dash_pos] != 45u8 {
         return false
     }
-    let i: u64 = 0u64
+    let i: u64 = start
     while i < dash_pos {
         if b[i] < 48u8 || b[i] > 57u8 {
             return false
@@ -160,7 +167,7 @@ priv fn validate_coding_system(
                 .Error,
                 "code-invalid",
                 "$path.code",
-                "Invalid LOINC code '$code' for system http://loinc.org (expected N+-N)",
+                "Invalid LOINC code '$code' for system http://loinc.org (expected N+-N or LPN+-N)",
             )
         }
         return ()
@@ -193,10 +200,10 @@ priv fn validate_coding_system(
         if code.is_empty() {
             push_issue(
                 mut issues,
-                .Error,
+                .Warning,
                 "code-invalid",
                 "$path.code",
-                "UCUM unit code cannot be empty for system http://unitsofmeasure.org",
+                "UCUM system http://unitsofmeasure.org specified without a 'code'",
             )
         }
         return ()
@@ -302,6 +309,7 @@ priv fn validate_codeable_concept(
     }
     let has_coding: bool = false
     let has_text: bool = false
+    let has_extension: bool = false
     let iter = c
     loop {
         let .Some(f) = iter.next_field()? else { break () }
@@ -309,6 +317,15 @@ priv fn validate_codeable_concept(
             if f.value.kind()? == .Str {
                 if !f.value.as_str()?.is_empty() {
                     has_text = true
+                }
+            }
+        } else if f.key_eq("extension") {
+            if f.value.kind()? != .Array {
+                push_issue(mut issues, .Error, "structure", "$path.extension", "Expected extension array")
+            } else {
+                let exiter = f.value
+                if exiter.next_elem()?.is_some() {
+                    has_extension = true
                 }
             }
         } else if f.key_eq("coding") {
@@ -373,13 +390,13 @@ priv fn validate_codeable_concept(
             }
         }
     }
-    if !has_coding && !has_text {
+    if !has_coding && !has_text && !has_extension {
         push_issue(
             mut issues,
             .Error,
             "required",
             "$path.coding",
-            "CodeableConcept requires at least one coding entry or non-empty text",
+            "CodeableConcept requires at least one coding entry, non-empty text, or extension",
         )
     }
 }
