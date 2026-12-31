@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 270" role="img" aria-labelledby="eff-title eff-desc">
+  <title id="eff-title">blood-fhir Compile-Time Zero-Capability Effect Architecture</title>
+  <desc id="eff-desc">Shows how blood_fhir enforces caps: [] at compile time while wiring pure algebraic effects DeidPolicyCap and AuditCap to native CLI and 0-import WebAssembly targets.</desc>
+  <rect width="860" height="270" rx="12" fill="#0d0c0c" stroke="#2a2725" stroke-width="1"/>
+  <text x="28" y="36" font-family="'Segoe UI', system-ui, sans-serif" font-size="16" font-weight="700" fill="#efede7">Compile-Time Effect &amp; Zero-Capability Boundary (caps: [])</text>
+  <text x="28" y="56" font-family="ui-monospace, Consolas, monospace" font-size="11.5" fill="#a6a29a">blood_fhir core cannot compile host Fs, Net, Process, Env, Clock, or Stdio calls — enforced by the Blood typechecker.</text>
+  <line x1="28" y1="70" x2="832" y2="70" stroke="#2a2725" stroke-width="1"/>
+
+  <!-- Left box: Pure Core -->
+  <rect x="28" y="92" width="260" height="150" rx="8" fill="#141312" stroke="#c81634" stroke-width="1.4"/>
+  <text x="44" y="118" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700" fill="#ff4157">blood_fhir Core (caps: [])</text>
+  <text x="44" y="142" font-family="'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#efede7">• validate_fhir_resource (R4)</text>
+  <text x="44" y="164" font-family="'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#efede7">• deidentify_fhir_json (Safe Harbor)</text>
+  <text x="44" y="186" font-family="'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#efede7">• ISO-8601 + 17 HHS &lt;20k ZIPs</text>
+  <text x="44" y="208" font-family="'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#efede7">• Free-text PII scanner + SHA-256</text>
+  <text x="44" y="230" font-family="ui-monospace, Consolas, monospace" font-size="11" fill="#6cd49c">ZERO host I/O · ZERO network</text>
+
+  <!-- Arrow 1 -->
+  <line x1="288" y1="167" x2="328" y2="167" stroke="#a6a29a" stroke-width="1.5"/>
+  <polygon points="328,162 338,167 328,172" fill="#a6a29a"/>
+
+  <!-- Middle box: Pure Algebraic Effects -->
+  <rect x="340" y="92" width="236" height="150" rx="8" fill="#141312" stroke="#3b3734" stroke-width="1.2"/>
+  <text x="356" y="118" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700" fill="#efede7">Algebraic Effect Layers</text>
+  <text x="356" y="142" font-family="ui-monospace, Consolas, monospace" font-size="11.5" fill="#ff4157">service DeidPolicyCap</text>
+  <text x="356" y="160" font-family="'Segoe UI', system-ui, sans-serif" font-size="12" fill="#a6a29a">SafeHarborStrict / ResearchYearOnly</text>
+  <text x="356" y="177" font-family="'Segoe UI', system-ui, sans-serif" font-size="12" fill="#a6a29a">DateShiftPolicy / RefYearPolicy</text>
+  <text x="356" y="204" font-family="ui-monospace, Consolas, monospace" font-size="11.5" fill="#6cd49c">service AuditCap</text>
+  <text x="356" y="222" font-family="'Segoe UI', system-ui, sans-serif" font-size="12" fill="#a6a29a">CollectingAuditCap / NoopAuditCap</text>
+
+  <!-- Arrows to targets -->
+  <line x1="576" y1="132" x2="616" y2="132" stroke="#a6a29a" stroke-width="1.5"/>
+  <polygon points="616,127 626,132 616,137" fill="#a6a29a"/>
+  <line x1="576" y1="202" x2="616" y2="202" stroke="#a6a29a" stroke-width="1.5"/>
+  <polygon points="616,197 626,202 616,207" fill="#a6a29a"/>
+
+  <!-- Right top: WASM -->
+  <rect x="628" y="92" width="204" height="68" rx="8" fill="#141312" stroke="#6cd49c" stroke-width="1.2"/>
+  <text x="642" y="116" font-family="ui-monospace, Consolas, monospace" font-size="12.5" font-weight="700" fill="#6cd49c">blood_fhir.wasm</text>
+  <text x="642" y="135" font-family="'Segoe UI', system-ui, sans-serif" font-size="11.5" fill="#efede7">0 host imports · 110.6 KiB br</text>
+  <text x="642" y="151" font-family="ui-monospace, Consolas, monospace" font-size="10.5" fill="#a6a29a">fhir_validate · fhir_deidentify</text>
+
+  <!-- Right bottom: Native CLI -->
+  <rect x="628" y="174" width="204" height="68" rx="8" fill="#141312" stroke="#3b3734" stroke-width="1.2"/>
+  <text x="642" y="198" font-family="ui-monospace, Consolas, monospace" font-size="12.5" font-weight="700" fill="#efede7">examples/fhir_cli</text>
+  <text x="642" y="217" font-family="'Segoe UI', system-ui, sans-serif" font-size="11.5" fill="#a6a29a">Separate shell [.Fs, .Stdio, .Env]</text>
+  <text x="642" y="233" font-family="ui-monospace, Consolas, monospace" font-size="10.5" fill="#a6a29a">4.9 MiB RSS · Native -O3</text>
+</svg>

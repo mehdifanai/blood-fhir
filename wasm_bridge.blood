@@ -1,0 +1,59 @@
+namespace blood_fhir_wasm
+
+/// Zero-import WASM C-ABI entrypoint: HL7 FHIR R4 resource & Bundle validator.
+/// Input: UTF-8 JSON bytes of a FHIR R4 resource or Bundle.
+/// Output: writes structured `OperationOutcome` JSON into `out`, returning bytes written
+/// (or negative required length if `out` is too small).
+@export("fhir_validate")
+pub fn fhir_validate(input: [u8], mut out: [u8]) -> i32 {
+    let out_buf = std.bytes.Bytes.with_capacity(512u64)
+    blood_fhir.validate_fhir_bytes_into(input, mut out_buf)
+    let n = out_buf.len()
+    if n > out.len() {
+        return -(n.to_i32())
+    }
+    if n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out, out_buf.view_of())
+    }
+    n.to_i32()
+}
+
+/// Zero-import WASM C-ABI entrypoint: HIPAA Safe Harbor (45 CFR 164.514(b)(2))
+/// de-identification engine with structured Redaction Audit Ledger.
+///
+/// Parameters:
+/// - `input`: UTF-8 JSON bytes of a FHIR R4 resource or Bundle.
+/// - `mode`: `0` = strict Safe Harbor (`SafeHarborRefYearPolicy`), `1` = research year-only
+///   (`ResearchRefYearPolicy`). Unknown values fail closed to `0` (strict Safe Harbor).
+/// - `ref_year`: 4-digit reference year for age > 89 capping (e.g., `2027`). Passing `0`
+///   or an out-of-range value safely defaults to `blood_fhir.DEFAULT_REFERENCE_YEAR` (`2027`).
+/// - `out`: caller-allocated output buffer (returns negative required size if too small).
+///
+/// Security invariant: WASM de-identification uses secret-free literal `"[REDACTED]"` for
+/// identifiers (zero hardcoded public salt).
+@export("fhir_deidentify")
+pub fn fhir_deidentify(input: [u8], mode: i32, ref_year: i32, mut out: [u8]) -> i32 {
+    let effective_year: u64 = if ref_year >= 1900i32 && ref_year <= 9999i32 {
+        ref_year.to_u64()
+    } else {
+        blood_fhir.DEFAULT_REFERENCE_YEAR
+    }
+    let out_buf = std.bytes.Bytes.with_capacity(input.len() + 512u64)
+    if mode == 1i32 {
+        provide { blood_fhir.ResearchRefYearPolicy(effective_year, ""), blood_fhir.CollectingAuditCap } {
+            blood_fhir.deidentify_fhir_bytes_into(input, mut out_buf)
+        }
+    } else {
+        provide { blood_fhir.SafeHarborRefYearPolicy(effective_year), blood_fhir.CollectingAuditCap } {
+            blood_fhir.deidentify_fhir_bytes_into(input, mut out_buf)
+        }
+    }
+    let n = out_buf.len()
+    if n > out.len() {
+        return -(n.to_i32())
+    }
+    if n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out, out_buf.view_of())
+    }
+    n.to_i32()
+}

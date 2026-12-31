@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>blood-fhir v0.9.0 — HL7 FHIR R4 Validator &amp; HIPAA Safe Harbor Engine in Blood WASM</title>
+  <meta name="description" content="Zero-capability (caps: []) pure-Blood HL7 FHIR R4 validator and HIPAA Safe Harbor (45 CFR 164.514(b)(2)) de-identification engine running 100% client-side in zero-import WebAssembly.">
+  <meta property="og:title" content="blood-fhir v0.9.0 — HL7 FHIR R4 Validator &amp; HIPAA Safe Harbor Engine">
+  <meta property="og:description" content="Zero-capability pure-Blood HL7 FHIR R4 validator and HIPAA Safe Harbor de-identification engine with 0-import WebAssembly.">
+  <meta property="og:image" content="og-card.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
+          <path d="M32 6C32 6 13 27.2 13 40.2C13 50.9 21.5 58 32 58C42.5 58 51 50.9 51 40.2C51 27.2 32 6 32 6Z" fill="currentColor"/>
+          <path d="M29 30.5H35V36.8H41.3V42.8H35V49.1H29V42.8H22.7V36.8H29V30.5Z" fill="#faf8f5"/>
+        </svg>
+        <span class="brand-name">blood-fhir</span>
+        <span class="pill pill-accent">v0.9.0</span>
+        <span class="pill">caps: []</span>
+      </div>
+      <nav class="nav" aria-label="Primary navigation">
+        <a href="#playground">Playground</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#embed">JS Embed</a>
+        <a href="https://github.com/mehdifanai/blood-fhir" rel="noopener noreferrer">GitHub</a>
+        <button type="button" id="theme-toggle" class="btn btn-ghost" aria-label="Toggle color theme">Light mode</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero" aria-labelledby="hero-heading">
+      <h1 id="hero-heading">HL7 FHIR R4 Validation &amp; HIPAA Safe Harbor De-Identification in Zero-Import WebAssembly</h1>
+      <p class="lead">
+        Pure-Blood (<code>v0.0.28</code>) clinical resource validator and 45 CFR &sect;164.514(b)(2) Safe Harbor de-identification engine compiled with <code>caps: []</code> and exported to a standalone <code>110.6 KiB</code> Brotli WebAssembly module with zero host imports.
+      </p>
+      <div class="trust-strip" role="note" aria-label="Execution boundary and synthetic data notice">
+        <span class="pill pill-ok" id="wasm-status">loading blood_fhir.wasm…</span>
+        <span class="trust-copy">
+          100% Client-Side WebAssembly (<code>0</code> host imports, zero network calls) — synthetic demo fixtures only; not a substitute for institutional HIPAA legal review.
+        </span>
+      </div>
+    </section>
+
+    <section id="playground" class="section" aria-labelledby="playground-heading">
+      <div class="section-head">
+        <h2 id="playground-heading">Interactive WASM Workbench</h2>
+        <div class="meta-inline">
+          <span class="pill" id="op-badge">Ready</span>
+          <span class="mono tabular muted" id="latency-readout">—</span>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <div class="segmented" role="group" aria-label="Synthetic FHIR R4 presets">
+          <button type="button" class="seg-btn is-active" data-preset="patient" aria-pressed="true">Patient (Age 92 + 03601)</button>
+          <button type="button" class="seg-btn" data-preset="observation" aria-pressed="false">Observation (LOINC HbA1c)</button>
+          <button type="button" class="seg-btn" data-preset="bundle" aria-pressed="false">Bundle (3 Resources)</button>
+          <button type="button" class="seg-btn" data-preset="invalid" aria-pressed="false">Invalid FHIR R4</button>
+        </div>
+        <div class="action-group">
+          <button type="button" id="btn-validate" class="btn btn-primary">Validate R4 (<code>fhir_validate</code>)</button>
+          <button type="button" id="btn-deidentify" class="btn btn-secondary">De-Identify Safe Harbor (<code>fhir_deidentify</code>)</button>
+        </div>
+      </div>
+
+      <div class="split-workbench">
+        <div class="pane">
+          <div class="pane-head">
+            <label for="fhir-input" class="pane-title">FHIR R4 JSON Input (Synthetic Fixture)</label>
+            <span class="mono tabular muted" id="input-bytes">0 B</span>
+          </div>
+          <textarea
+            id="fhir-input"
+            class="code-editor"
+            spellcheck="false"
+            aria-label="FHIR R4 JSON input"
+            placeholder="Paste a synthetic HL7 FHIR R4 resource or Bundle JSON..."
+          ></textarea>
+        </div>
+
+        <div class="pane">
+          <div class="pane-head">
+            <span class="pane-title" id="output-title">WASM Output</span>
+            <div class="pane-head-actions">
+              <span class="pill" id="summary-pill">idle</span>
+              <button type="button" id="btn-copy-output" class="btn btn-ghost btn-sm">Copy JSON</button>
+            </div>
+          </div>
+          <pre id="fhir-output" class="code-output" tabindex="0" aria-live="polite">Select a preset and run Validate R4 or De-Identify Safe Harbor.</pre>
+        </div>
+      </div>
+
+      <div class="ledger-panel" aria-labelledby="ledger-heading">
+        <div class="pane-head">
+          <h3 id="ledger-heading" class="pane-title">Live Audit &amp; Diagnostics Ledger</h3>
+          <span class="mono tabular muted" id="ledger-count">0 entries</span>
+        </div>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Live Audit and Diagnostics Ledger">
+          <table class="ledger-table">
+            <thead id="ledger-head">
+              <tr>
+                <th scope="col">Path / Expression</th>
+                <th scope="col">Rule / Severity</th>
+                <th scope="col">Category / Code</th>
+                <th scope="col">Action / Diagnostics</th>
+              </tr>
+            </thead>
+            <tbody id="ledger-body">
+              <tr>
+                <td colspan="4" class="muted">Run <code>fhir_validate</code> or <code>fhir_deidentify</code> to populate the live ledger.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="benchmarks" class="section" aria-labelledby="bench-heading">
+      <div class="section-head">
+        <h2 id="bench-heading">Peer Benchmarks &amp; Live Browser Timing</h2>
+        <button type="button" id="btn-run-bench" class="btn btn-secondary">Run Live WASM Benchmark (500×)</button>
+      </div>
+      <p class="section-note">
+        Identical <code>1,900 B</code> synthetic 4-resource FHIR R4 <code>Bundle</code> (<code>Patient</code> age 92 + <code>03601</code> ZIP + <code>Observation</code> + <code>Condition</code> + <code>MedicationRequest</code>) measured on <code>Windows x64</code>. Native Blood runs the full fail-closed Safe Harbor engine + <code>64</code>-level depth guard + empty-container pruning at <code>29.98 µs</code> (<code>33,354 ops/s</code>, <code>4.9 MiB</code> peak RSS); zero-import WASM runs at near-parity with native Python 3.15 on validation with zero host imports.
+      </p>
+
+      <div class="live-bench-bar" id="live-bench-bar" aria-live="polite">
+        <span class="mono muted" id="live-bench-status">Click “Run Live WASM Benchmark” to measure real in-tab throughput of <code>blood_fhir.wasm</code>.</span>
+      </div>
+
+      <figure class="chart-figure">
+        <img src="assets/benchmarks.svg" alt="Peer benchmark comparison chart for Blood Native, Node.js V8, Blood WASM, and Python 3.15 on synthetic FHIR R4 Bundle validation and Safe Harbor de-identification." class="chart-img" width="860" height="400">
+      </figure>
+
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Peer benchmark comparison table">
+        <table class="ledger-table">
+          <thead>
+            <tr>
+              <th scope="col">Target / Runtime</th>
+              <th scope="col">Validate Bundle</th>
+              <th scope="col">Validate ops/s</th>
+              <th scope="col">De-Identify Safe Harbor</th>
+              <th scope="col">De-Identify ops/s</th>
+              <th scope="col">Sandbox / Footprint</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Blood Native (<code>-O3</code>)</strong></td>
+              <td class="mono tabular">12.36 µs</td>
+              <td class="mono tabular">80,880</td>
+              <td class="mono tabular">29.98 µs</td>
+              <td class="mono tabular">33,354</td>
+              <td class="mono"><code>caps: []</code> · 4.9 MiB RSS</td>
+            </tr>
+            <tr>
+              <td>Node.js v24.24.0 (V8)</td>
+              <td class="mono tabular"><strong>5.97 µs</strong></td>
+              <td class="mono tabular"><strong>167,426</strong></td>
+              <td class="mono tabular"><strong>12.56 µs</strong></td>
+              <td class="mono tabular"><strong>79,623</strong></td>
+              <td class="mono">Core peer · full host runtime</td>
+            </tr>
+            <tr>
+              <td>Python 3.15.3 (stdlib)</td>
+              <td class="mono tabular">19.23 µs</td>
+              <td class="mono tabular">51,990</td>
+              <td class="mono tabular">43.58 µs</td>
+              <td class="mono tabular">22,947</td>
+              <td class="mono">Core peer · full host runtime</td>
+            </tr>
+            <tr>
+              <td><strong>Blood WASM (<code>--opt z</code>)</strong></td>
+              <td class="mono tabular">20.77 µs</td>
+              <td class="mono tabular">48,139</td>
+              <td class="mono tabular">55.35 µs</td>
+              <td class="mono tabular">18,067</td>
+              <td class="mono">0 host imports · 110.6 KiB br</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="embed" class="section" aria-labelledby="embed-heading">
+      <div class="section-head">
+        <h2 id="embed-heading">Drop-In Zero-Import JavaScript Embed</h2>
+        <button type="button" id="btn-copy-embed" class="btn btn-ghost">Copy snippet</button>
+      </div>
+      <p class="section-note">
+        Instantiate <code>blood_fhir.wasm</code> with an empty import object <code>{}</code> in any browser, Cloudflare Worker, or Node.js runtime — zero network calls, zero filesystem access, zero npm dependencies.
+      </p>
+      <pre id="embed-snippet" class="code-output code-embed" tabindex="0">const wasmBytes = await fetch("blood_fhir.wasm").then((r) =&gt; r.arrayBuffer());
+const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+instance.exports.__wasm_call_ctors?.();
+const { memory, blood_alloc, blood_free, fhir_validate, fhir_deidentify } = instance.exports;
+
+function callBloodFhir(exportName, jsonText, refYear = new Date().getUTCFullYear()) {
+  const inBytes = new TextEncoder().encode(jsonText);
+  const inPtr = blood_alloc(inBytes.length || 1, 16) &gt;&gt;&gt; 0;
+  let outCap = 8192;
+  let outPtr = blood_alloc(outCap, 16) &gt;&gt;&gt; 0;
+  new Uint8Array(memory.buffer).set(inBytes, inPtr);
+  const invoke = (op, oc) =&gt;
+    exportName === "fhir_deidentify"
+      ? fhir_deidentify(inPtr, inBytes.length, 0, refYear, op, oc)
+      : fhir_validate(inPtr, inBytes.length, op, oc);
+  let n = invoke(outPtr, outCap);
+  if (n &lt; 0) {
+    blood_free(outPtr, outCap);
+    outCap = -n + 64;
+    outPtr = blood_alloc(outCap, 16) &gt;&gt;&gt; 0;
+    n = invoke(outPtr, outCap);
+  }
+  const text = new TextDecoder().decode(new Uint8Array(memory.buffer, outPtr, n));
+  blood_free(inPtr, inBytes.length || 1);
+  blood_free(outPtr, outCap);
+  return JSON.parse(text);
+}
+
+const outcome = callBloodFhir("fhir_validate", JSON.stringify(syntheticBundle));
+const cleaned = callBloodFhir("fhir_deidentify", JSON.stringify(syntheticBundle), 2027);</pre>
+    </section>
+
+    <div id="sr-status" class="sr-only" aria-live="polite"></div>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span>MIT License &copy; Mehdi Fanai · Built in pure Blood <code>v0.0.28</code> (<code>caps: []</code>)</span>
+      <span>Synthetic HL7 FHIR R4 fixtures only — never submit real patient data to public demos.</span>
+    </div>
+  </footer>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

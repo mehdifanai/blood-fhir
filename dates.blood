@@ -1,0 +1,295 @@
+namespace blood_fhir
+
+/// Gregorian leap year rule: divisible by 4, except centuries not divisible by 400.
+pub fn is_leap_year(year: u64) -> bool {
+    (year % 4u64 == 0u64 && year % 100u64 != 0u64) || (year % 400u64 == 0u64)
+}
+
+/// Number of calendar days in `(year, month)` for month in `1..=12` (0 if out of range).
+pub fn days_in_month(year: u64, month: u64) -> u64 {
+    match month {
+        1u64 | 3u64 | 5u64 | 7u64 | 8u64 | 10u64 | 12u64 => 31u64
+        4u64 | 6u64 | 9u64 | 11u64 => 30u64
+        2u64 => if is_leap_year(year) { 29u64 } else { 28u64 }
+        _ => 0u64
+    }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn parse_digits_slice(bytes: [u8], start: u64, count: u64) -> Option<u64> {
+    if start + count > bytes.len() {
+        return .None
+    }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let ch = bytes[start + i]
+        if !is_ascii_digit(ch) {
+            return .None
+        }
+        val = val * 10u64 + (ch - 48u8).to_u64()
+        i += 1u64
+    }
+    .Some(val)
+}
+
+/// Parsed FHIR ISO-8601 date components.
+@derive(Copy, Show, Eq)
+pub struct ParsedDate {
+    pub year: u64,
+    pub has_month: bool,
+    pub month: u64,
+    pub has_day: bool,
+    pub day: u64,
+}
+
+/// Strictly parses a FHIR R4 `date` from raw UTF-8/ASCII bytes (`YYYY`, `YYYY-MM`, or `YYYY-MM-DD`)
+/// without ever slicing `str` on unvalidated UTF-8 boundaries.
+pub fn parse_iso8601_date_bytes(b: [u8]) -> Option<ParsedDate> {
+    let n = b.len()
+    if n != 4u64 && n != 7u64 && n != 10u64 {
+        return .None
+    }
+    let .Some(year) = parse_digits_slice(b, 0u64, 4u64) else { return .None }
+    if year == 0u64 {
+        return .None
+    }
+    if n == 4u64 {
+        return .Some(ParsedDate {
+            year,
+            has_month: false,
+            month: 0u64,
+            has_day: false,
+            day: 0u64,
+        })
+    }
+    if b[4u64] != 45u8 {
+        return .None
+    }
+    let .Some(month) = parse_digits_slice(b, 5u64, 2u64) else { return .None }
+    if month < 1u64 || month > 12u64 {
+        return .None
+    }
+    if n == 7u64 {
+        return .Some(ParsedDate {
+            year,
+            has_month: true,
+            month,
+            has_day: false,
+            day: 0u64,
+        })
+    }
+    if b[7u64] != 45u8 {
+        return .None
+    }
+    let .Some(day) = parse_digits_slice(b, 8u64, 2u64) else { return .None }
+    let max_day = days_in_month(year, month)
+    if day < 1u64 || day > max_day {
+        return .None
+    }
+    .Some(ParsedDate {
+        year,
+        has_month: true,
+        month,
+        has_day: true,
+        day,
+    })
+}
+
+/// Strictly parses a FHIR R4 `date` string (`YYYY`, `YYYY-MM`, or `YYYY-MM-DD`)
+/// validating Gregorian leap years and calendar day bounds.
+pub fn parse_iso8601_date(s: str) -> Option<ParsedDate> {
+    let b: [u8] = s
+    parse_iso8601_date_bytes(b)
+}
+
+/// Returns `true` iff `s` is a valid FHIR R4 ISO-8601 `date` (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`).
+pub fn is_valid_iso8601_date(s: str) -> bool {
+    parse_iso8601_date(s).is_some()
+}
+
+/// Returns `true` iff `s` is a valid FHIR R4 ISO-8601 `instant`:
+/// `YYYY-MM-DDThh:mm:ss(.fff...)?(Z|[+-]hh:mm)` (full date, seconds, and timezone required).
+/// Safe on arbitrary non-ASCII UTF-8 strings (validates raw bytes directly without UTF-8 slicing).
+pub fn is_valid_iso8601_instant(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len()
+    if n < 20u64 {
+        return false
+    }
+    // Validate date prefix YYYY-MM-DD directly on raw bytes (UTF-8 boundary safe)
+    if parse_iso8601_date_bytes(b[0u64..10u64]).is_none() {
+        return false
+    }
+    if b[10u64] != 84u8 {
+        // Must be 'T'
+        return false
+    }
+    let .Some(hour) = parse_digits_slice(b, 11u64, 2u64) else { return false }
+    if b[13u64] != 58u8 {
+        return false
+    }
+    let .Some(minute) = parse_digits_slice(b, 14u64, 2u64) else { return false }
+    if b[16u64] != 58u8 {
+        return false
+    }
+    let .Some(second) = parse_digits_slice(b, 17u64, 2u64) else { return false }
+    if hour > 23u64 || minute > 59u64 || second > 59u64 {
+        return false
+    }
+    let pos: u64 = 19u64
+    // Optional fractional seconds (.digits)
+    if pos < n && b[pos] == 46u8 {
+        pos += 1u64
+        let frac_start = pos
+        while pos < n && is_ascii_digit(b[pos]) {
+            pos += 1u64
+        }
+        if pos == frac_start {
+            return false
+        }
+    }
+    // Timezone suffix required: Z or +hh:mm / -hh:mm
+    if pos >= n {
+        return false
+    }
+    if b[pos] == 90u8 {
+        // 'Z'
+        return pos + 1u64 == n
+    }
+    if b[pos] == 43u8 || b[pos] == 45u8 {
+        // '+' or '-'
+        if pos + 6u64 != n {
+            return false
+        }
+        let .Some(tz_h) = parse_digits_slice(b, pos + 1u64, 2u64) else { return false }
+        if b[pos + 3u64] != 58u8 {
+            return false
+        }
+        let .Some(tz_m) = parse_digits_slice(b, pos + 4u64, 2u64) else { return false }
+        return tz_h <= 23u64 && tz_m <= 59u64
+    }
+    false
+}
+
+/// Returns `true` iff `s` is a valid FHIR R4 ISO-8601 `dateTime`:
+/// `YYYY`, `YYYY-MM`, `YYYY-MM-DD`, or `YYYY-MM-DDThh:mm:ss(.fff...)?(Z|[+-]hh:mm)`.
+/// Safe on arbitrary non-ASCII UTF-8 strings (validates raw bytes directly without UTF-8 slicing).
+pub fn is_valid_iso8601_datetime(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len()
+    if n == 4u64 || n == 7u64 || n == 10u64 {
+        return parse_iso8601_date_bytes(b).is_some()
+    }
+    is_valid_iso8601_instant(s)
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+/// Converts days since 1970-01-01 back to `(year, month, day)`.
+priv fn civil_from_days(z_in: i64) -> ParsedDate {
+    let z = z_in + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let final_y = if m <= 2i64 { y + 1i64 } else { y }
+    let uy = if final_y < 1i64 { 1u64 } else { final_y.to_u64() }
+    ParsedDate {
+        year: uy,
+        has_month: true,
+        month: m.to_u64(),
+        has_day: true,
+        day: d.to_u64(),
+    }
+}
+
+priv fn push_padded_4(mut out: std.bytes.Bytes, v: u64) {
+    if v < 10u64 {
+        out.push_str("000")
+    } else if v < 100u64 {
+        out.push_str("00")
+    } else if v < 1000u64 {
+        out.push_str("0")
+    }
+    out.push_u64(v)
+}
+
+priv fn push_padded_2(mut out: std.bytes.Bytes, v: u64) {
+    if v < 10u64 {
+        out.push_byte(48u8)
+    }
+    out.push_u64(v)
+}
+
+/// Shifts a valid ISO-8601 date or dateTime string by `shift_days` days.
+/// Safe on arbitrary non-ASCII UTF-8 strings; falls back to year-only truncation if the input
+/// is `YYYY`, `YYYY-MM`, or malformed.
+pub fn shift_iso8601_date(s: str, shift_days: i64) -> str {
+    let b: [u8] = s
+    if b.len() < 10u64 {
+        return extract_year_prefix(s)
+    }
+    let .Some(pd) = parse_iso8601_date_bytes(b[0u64..10u64]) else {
+        return extract_year_prefix(s)
+    }
+    let days = days_from_civil(pd.year.to_i64(), pd.month.to_i64(), pd.day.to_i64())
+    let shifted = civil_from_days(days + shift_days)
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    push_padded_4(mut out, shifted.year)
+    out.push_byte(45u8)
+    push_padded_2(mut out, shifted.month)
+    out.push_byte(45u8)
+    push_padded_2(mut out, shifted.day)
+    if b.len() > 10u64 {
+        // Bytes 0..10 were verified ASCII digits/hyphens, so byte 10 is a valid UTF-8 boundary.
+        out.push_bytes(b[10u64..b.len()])
+    }
+    out.to_str() catch { std.Malformed { .. } => format_year_4(shifted.year) }
+}
+
+/// Extracts the leading 4-digit year from a FHIR date/dateTime string, or `""` if invalid.
+pub fn extract_year_prefix(s: str) -> str {
+    let b: [u8] = s
+    if b.len() >= 4u64 {
+        let .Some(y) = parse_digits_slice(b, 0u64, 4u64) else { return "" }
+        if y == 0u64 {
+            return ""
+        }
+        return format_year_4(y)
+    }
+    ""
+}
+
+/// Extracts the leading 4-digit year as `u64`, if valid.
+pub fn extract_year_u64(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len() < 4u64 {
+        return .None
+    }
+    let .Some(y) = parse_digits_slice(b, 0u64, 4u64) else { return .None }
+    if y == 0u64 { .None } else { .Some(y) }
+}
+
+/// Formats a 4-digit year string (e.g. `1935` -> `"1935"`).
+pub fn format_year_4(year: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    push_padded_4(mut out, year)
+    out.to_str() catch { std.Malformed { .. } => "1935" }
+}

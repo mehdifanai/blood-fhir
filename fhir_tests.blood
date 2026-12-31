@@ -1,0 +1,1585 @@
+namespace blood_fhir
+
+// ============================================================================
+// Synthetic-Only Test Fixtures (Zero PHI)
+// ============================================================================
+
+priv const SYNTH_PATIENT_AGE92_LOWPOP: str = """
+{
+  "resourceType": "Patient",
+  "id": "pat-synth-92",
+  "active": true,
+  "identifier": [
+    {"system": "http://hl7.org/fhir/sid/us-ssn", "value": "900-12-3456"},
+    {"system": "http://example.org/mrn", "value": "MRN-884210", "period": {"start": "2020-04-15"}}
+  ],
+  "name": [{"use": "official", "family": "Synthetic", "given": ["Jane", "M."]}],
+  "telecom": [
+    {"system": "phone", "value": "555-0100"},
+    {"system": "email", "value": "jane.synthetic@example.org"}
+  ],
+  "gender": "female",
+  "birthDate": "1934-05-14",
+  "address": [
+    {
+      "line": ["742 Evergreen Synthetic Ln"],
+      "city": "Faketown",
+      "district": "Mock County",
+      "state": "NH",
+      "postalCode": "03601",
+      "country": "US"
+    }
+  ],
+  "photo": [{"contentType": "image/png", "url": "https://example.org/synth-photo.png"}],
+  "contact": [
+    {
+      "name": {"family": "Synthetic", "given": ["Alex"]},
+      "telecom": [{"system": "phone", "value": "555-0199"}]
+    }
+  ],
+  "text": {
+    "status": "generated",
+    "div": "<div>Patient note: SSN 900-12-3456, email jane.synthetic@example.org, phone (402)555-0188, portal https://portal.example.org/u/42, IP 192.0.2.44.</div>"
+  }
+}
+"""
+
+priv const SYNTH_OBSERVATION_HBA1C: str = """
+{
+  "resourceType": "Observation",
+  "id": "obs-hba1c-01",
+  "status": "final",
+  "code": {
+    "coding": [
+      {"system": "http://loinc.org", "code": "4548-4", "display": "Hemoglobin A1c/Hemoglobin.total in Blood"}
+    ]
+  },
+  "subject": {"reference": "Patient/pat-synth-92"},
+  "effectiveDateTime": "2026-06-10T09:15:00Z",
+  "valueQuantity": {
+    "value": 6.4,
+    "unit": "%",
+    "system": "http://unitsofmeasure.org",
+    "code": "%"
+  }
+}
+"""
+
+priv const SYNTH_CONDITION_T2DM: str = """
+{
+  "resourceType": "Condition",
+  "id": "cond-synth-01",
+  "clinicalStatus": {
+    "coding": [{"system": "http://terminology.hl7.org/CodeSystem/condition-clinical", "code": "active"}]
+  },
+  "verificationStatus": {
+    "coding": [{"system": "http://terminology.hl7.org/CodeSystem/condition-verification", "code": "confirmed"}]
+  },
+  "code": {
+    "coding": [{"system": "http://snomed.info/sct", "code": "44054006", "display": "Type 2 diabetes mellitus"}]
+  },
+  "subject": {"reference": "Patient/pat-synth-92"},
+  "onsetDateTime": "2020-02-29",
+  "recordedDate": "2020-03-01"
+}
+"""
+
+priv const SYNTH_MEDREQ_METFORMIN: str = """
+{
+  "resourceType": "MedicationRequest",
+  "id": "med-synth-01",
+  "status": "active",
+  "intent": "order",
+  "medicationCodeableConcept": {
+    "coding": [{"system": "http://www.nlm.nih.gov/research/umls/rxnorm", "code": "860975", "display": "Metformin 500 MG"}]
+  },
+  "subject": {"reference": "Patient/pat-synth-92"},
+  "authoredOn": "2026-06-10T09:20:00Z"
+}
+"""
+
+priv const SYNTH_DIAGREPORT: str = """
+{
+  "resourceType": "DiagnosticReport",
+  "id": "dr-synth-01",
+  "status": "final",
+  "code": {
+    "coding": [{"system": "http://loinc.org", "code": "24323-8", "display": "Comprehensive metabolic panel"}]
+  },
+  "subject": {"reference": "Patient/pat-synth-92"},
+  "effectiveDateTime": "2026-06-10T09:15:00Z",
+  "issued": "2026-06-10T11:00:00Z",
+  "result": [{"reference": "Observation/obs-hba1c-01"}]
+}
+"""
+
+priv const SYNTH_VALID_BUNDLE: str = """
+{
+  "resourceType": "Bundle",
+  "type": "collection",
+  "timestamp": "2026-06-15T14:30:00Z",
+  "entry": [
+    {
+      "fullUrl": "https://example.org/fhir/Patient/pat-synth-92",
+      "resource": {
+        "resourceType": "Patient",
+        "id": "pat-synth-92",
+        "name": [{"family": "Synthetic", "given": ["Jane"]}],
+        "gender": "female",
+        "birthDate": "1934-05-14",
+        "address": [{"line": ["100 Fake Rd"], "city": "Nowhere", "state": "NE", "postalCode": "68131"}]
+      }
+    },
+    {
+      "fullUrl": "urn:uuid:obs-hba1c-01",
+      "resource": {
+        "resourceType": "Observation",
+        "id": "obs-hba1c-01",
+        "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "4548-4"}]},
+        "subject": {"reference": "Patient/pat-synth-92"},
+        "effectiveDateTime": "2026-06-10T09:15:00Z"
+      }
+    },
+    {
+      "fullUrl": "urn:uuid:dr-synth-01",
+      "resource": {
+        "resourceType": "DiagnosticReport",
+        "id": "dr-synth-01",
+        "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "24323-8"}]},
+        "subject": {"reference": "Patient/pat-synth-92"},
+        "result": [{"reference": "Observation/obs-hba1c-01"}]
+      }
+    }
+  ]
+}
+"""
+
+// ============================================================================
+// 1. ISO-8601 Date, Leap-Year & UTF-8 Boundary Safety Tests
+// ============================================================================
+
+test "iso8601_valid_dates_and_leap_years" {
+    assert is_valid_iso8601_date("2024")
+    assert is_valid_iso8601_date("2024-02")
+    assert is_valid_iso8601_date("2024-02-29")
+    assert is_valid_iso8601_date("2000-02-29")
+    assert is_valid_iso8601_date("1930-05-14")
+    assert is_valid_iso8601_date("2026-12-31")
+}
+
+test "iso8601_rejects_invalid_dates_and_non_leap_years" {
+    assert !is_valid_iso8601_date("2025-02-29")
+    assert !is_valid_iso8601_date("1900-02-29")
+    assert !is_valid_iso8601_date("2025-13-01")
+    assert !is_valid_iso8601_date("2025-00-10")
+    assert !is_valid_iso8601_date("2025-04-31")
+    assert !is_valid_iso8601_date("2025-02-00")
+    assert !is_valid_iso8601_date("2025-2-9")
+    assert !is_valid_iso8601_date("not-a-date")
+}
+
+test "iso8601_datetime_validation" {
+    assert is_valid_iso8601_datetime("2024-02-29T23:59:59Z")
+    assert is_valid_iso8601_datetime("2026-06-15T14:30:00.125-05:00")
+    assert is_valid_iso8601_datetime("2026-06-15")
+    assert !is_valid_iso8601_datetime("2025-02-29T12:00:00Z")
+    assert !is_valid_iso8601_datetime("2026-06-15T24:00:00Z")
+    assert !is_valid_iso8601_datetime("2026-06-15T12:60:00Z")
+    assert !is_valid_iso8601_datetime("2026-06-15T12:00:00")
+}
+
+test "non_ascii_utf8_datetime_never_traps" {
+    // Regression test: multi-byte UTF-8 landing across byte index 10 must never trap
+    let bad_dt = "2025-01-0€€€€€€€"
+    assert !is_valid_iso8601_date(bad_dt)
+    assert !is_valid_iso8601_datetime(bad_dt)
+    assert shift_iso8601_date(bad_dt, 5i64) == "2025"
+    let obs = """
+{"resourceType":"Observation","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"4548-4"}]},"effectiveDateTime":"2025-01-0€€€€€€€"}
+"""
+    let r = validate_fhir_resource(obs)
+    assert !r.valid
+    assert r.error_count == 1u64
+}
+
+test "date_shift_crosses_leap_year_correctly" {
+    assert shift_iso8601_date("2024-02-28", 1i64) == "2024-02-29"
+    assert shift_iso8601_date("2024-02-28", 2i64) == "2024-03-01"
+    assert shift_iso8601_date("2025-02-28", 1i64) == "2025-03-01"
+    assert shift_iso8601_date("2026-01-05T10:00:00Z", -10i64) == "2025-12-26T10:00:00Z"
+}
+
+// ============================================================================
+// 2. HL7 FHIR R4 Resource, Cardinality & Bundle Validation Tests
+// ============================================================================
+
+test "validate_patient_valid" {
+    let r = validate_fhir_resource(SYNTH_PATIENT_AGE92_LOWPOP)
+    assert r.valid
+    assert r.resource_type == "Patient"
+    assert r.error_count == 0u64
+}
+
+test "validate_patient_invalid_gender_and_birthdate" {
+    let bad = """
+{"resourceType":"Patient","gender":"alien","birthDate":"2025-02-29","active":"yes"}
+"""
+    let r = validate_fhir_resource(bad)
+    assert !r.valid
+    assert r.error_count == 3u64
+}
+
+test "validate_observation_valid_hba1c" {
+    let r = validate_fhir_resource(SYNTH_OBSERVATION_HBA1C)
+    assert r.valid
+    assert r.error_count == 0u64
+    assert r.warning_count == 0u64
+}
+
+test "validate_observation_bad_status_and_invalid_loinc" {
+    let bad = """
+{"resourceType":"Observation","status":"invented","code":{"coding":[{"system":"http://loinc.org","code":"NOT-LOINC"}]}}
+"""
+    let r = validate_fhir_resource(bad)
+    assert !r.valid
+    assert r.error_count == 2u64
+}
+
+test "validate_r4_optional_cardinality_and_reference_variants" {
+    // Observation.subject (0..1), DiagnosticReport.subject (0..1), Condition.code (0..1) are optional in R4
+    let obs_no_sub = """
+{"resourceType":"Observation","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"4548-4"}]}}
+"""
+    assert validate_fhir_resource(obs_no_sub).valid
+
+    let dr_no_sub = """
+{"resourceType":"DiagnosticReport","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"24323-8"}]}}
+"""
+    assert validate_fhir_resource(dr_no_sub).valid
+
+    let cond_no_code = """
+{"resourceType":"Condition","subject":{"identifier":{"system":"http://example.org/mrn","value":"MRN-1"}}}
+"""
+    assert validate_fhir_resource(cond_no_code).valid
+
+    let cond_display_only_ref = """
+{"resourceType":"Condition","subject":{"display":"Synthetic Patient"}}
+"""
+    assert validate_fhir_resource(cond_display_only_ref).valid
+}
+
+test "validate_condition_valid_and_invalid_snomed" {
+    let ok = validate_fhir_resource(SYNTH_CONDITION_T2DM)
+    assert ok.valid
+    let bad = """
+{"resourceType":"Condition","clinicalStatus":{"coding":[{"code":"bogus"}]},"code":{"coding":[{"system":"http://snomed.info/sct","code":"abc"}]},"subject":{"reference":"Patient/p1"}}
+"""
+    let r = validate_fhir_resource(bad)
+    assert !r.valid
+    assert r.error_count == 2u64
+}
+
+test "validate_medication_request_valid_and_invalid_rxnorm" {
+    let ok = validate_fhir_resource(SYNTH_MEDREQ_METFORMIN)
+    assert ok.valid
+    let bad = """
+{"resourceType":"MedicationRequest","status":"active","intent":"bad-intent","medicationCodeableConcept":{"coding":[{"system":"http://www.nlm.nih.gov/research/umls/rxnorm","code":"rx-bad"}]},"subject":{"reference":"Patient/p1"}}
+"""
+    let r = validate_fhir_resource(bad)
+    assert !r.valid
+    assert r.error_count == 2u64
+}
+
+test "validate_diagnostic_report_valid" {
+    let r = validate_fhir_resource(SYNTH_DIAGREPORT)
+    assert r.valid
+    assert r.error_count == 0u64
+}
+
+test "validate_bundle_resolves_cross_references" {
+    let r = validate_fhir_resource(SYNTH_VALID_BUNDLE)
+    assert r.valid
+    assert r.error_count == 0u64
+}
+
+test "validate_bundle_document_flags_dangling_ref_as_error" {
+    let bad_bundle = """
+{
+  "resourceType": "Bundle",
+  "type": "document",
+  "entry": [
+    {
+      "resource": {
+        "resourceType": "Patient",
+        "id": "pat-1",
+        "gender": "other"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Observation",
+        "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "4548-4"}]},
+        "subject": {"reference": "Patient/missing"}
+      }
+    }
+  ]
+}
+"""
+    let r = validate_fhir_resource(bad_bundle)
+    assert !r.valid
+    assert r.error_count == 1u64
+    let json = validate_fhir_json(bad_bundle)
+    assert json.contains("Patient/missing")
+    assert json.contains("not-found")
+    assert json.contains("Bundle.entry[1].resource.subject.reference")
+}
+
+test "validate_bundle_searchset_and_transaction_warn_on_external_refs" {
+    let types: Vec<str> = ["searchset", "history", "batch", "transaction"]
+    let i: u64 = 0u64
+    while i < types.len() {
+        let bt = types[i]
+        let b = """
+{"resourceType":"Bundle","type":"$bt","entry":[{"resource":{"resourceType":"Observation","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"4548-4"}]},"subject":{"reference":"Patient/external-99"}}}]}
+"""
+        let r = validate_fhir_resource(b)
+        assert r.valid
+        assert r.error_count == 0u64
+        assert r.warning_count == 1u64
+        i += 1u64
+    }
+    assert i == 4u64
+}
+
+test "validate_malformed_json_and_trailing_garbage_rejected" {
+    let json = validate_fhir_json("{not valid json")
+    assert json.contains("\"resourceType\":\"OperationOutcome\"")
+    assert json.contains("\"valid\":false")
+    assert json.contains("\"errorCount\":1")
+
+    let trailing = validate_fhir_resource("{\"resourceType\":\"Patient\",\"gender\":\"female\"} trailing")
+    assert !trailing.valid
+    assert trailing.error_count == 1u64
+
+    let deid_trailing = deidentify_safe_harbor("{\"resourceType\":\"Patient\"}{\"extra\":1}")
+    assert deid_trailing.contains("\"error\":")
+    assert deid_trailing.contains("\"resource\":null")
+}
+
+test "validate_non_canonical_https_coding_system_warns" {
+    let obs = """
+{"resourceType":"Observation","status":"final","code":{"coding":[{"system":"https://loinc.org","code":"4548-4"}]},"subject":{"reference":"Patient/p1"}}
+"""
+    let r = validate_fhir_resource(obs)
+    assert r.valid
+    assert r.warning_count == 1u64
+}
+
+// ============================================================================
+// 3. HIPAA Safe Harbor De-Identification & Algebraic Effect Tests
+// ============================================================================
+
+test "all_17_hhs_low_pop_zip_prefixes_map_to_000" {
+    let prefixes: Vec<str> = [
+        "036", "059", "063", "102", "203", "556", "692", "790",
+        "821", "823", "830", "831", "878", "879", "884", "890", "893",
+    ]
+    let i: u64 = 0u64
+    while i < prefixes.len() {
+        let p = prefixes[i]
+        assert is_low_pop_zip_prefix(p)
+        let (z, low) = safe_harbor_zip3("${p}99")
+        assert z == "000"
+        assert low
+        i += 1u64
+    }
+    let (normal_z, normal_low) = safe_harbor_zip3("68131")
+    assert normal_z == "681"
+    assert !normal_low
+}
+
+test "deidentify_patient_secret_free_strict_safe_harbor_and_audit_ledger" {
+    provide { SafeHarborStrictPolicy, CollectingAuditCap } {
+        let out = deidentify_fhir_json(SYNTH_PATIENT_AGE92_LOWPOP)
+        // Must never contain raw identifiers or dates finer than year
+        assert !out.contains("Synthetic")
+        assert !out.contains("Jane")
+        assert !out.contains("900-12-3456")
+        assert !out.contains("MRN-884210")
+        assert !out.contains("2020-04-15")
+        assert !out.contains("555-0100")
+        assert !out.contains("(402)")
+        assert !out.contains("555-0188")
+        assert !out.contains("555-0199")
+        assert !out.contains("jane.synthetic@example.org")
+        assert !out.contains("742 Evergreen")
+        assert !out.contains("Faketown")
+        assert !out.contains("03601")
+        assert !out.contains("192.0.2.44")
+        assert !out.contains("portal.example.org")
+        // Secret-free default must emit [REDACTED], never PSEUDO- from a public salt
+        assert !out.contains("PSEUDO-")
+        assert out.contains("\"[REDACTED]\"")
+        assert out.contains("\"keyedPseudonymization\":false")
+        // Identifier period start generalized to year-only
+        assert out.contains("\"start\":\"2020\"")
+        // Must map low-pop ZIP 03601 -> 000 and preserve state NH
+        assert out.contains("\"postalCode\":\"000\"")
+        assert out.contains("\"state\":\"NH\"")
+        // Default ref year 2027 -> age > 89 capped to 1937 + age-90-plus extension
+        assert out.contains("\"birthDate\":\"1937\"")
+        assert out.contains("\"age90PlusRedacted\":true")
+        assert out.contains("age-90-plus")
+        assert AuditCap.count() >= 10u64
+    }
+}
+
+test "deidentify_keyed_policy_pseudonymizes_with_caller_secret" {
+    provide { KeyedSafeHarborPolicy(2027u64, "caller-managed-test-secret-01"), CollectingAuditCap } {
+        let out = deidentify_fhir_json(SYNTH_PATIENT_AGE92_LOWPOP)
+        assert !out.contains("900-12-3456")
+        assert !out.contains("MRN-884210")
+        assert out.contains("\"keyedPseudonymization\":true")
+        // SSN remains [REDACTED] in strict mode; MRN gets keyed PSEUDO-
+        assert out.contains("\"[REDACTED]\"")
+        assert out.contains("PSEUDO-")
+    }
+}
+
+test "deidentify_contained_patient_and_person_strip_phi" {
+    let obs_with_contained = """
+{
+  "resourceType": "Observation",
+  "id": "obs-c1",
+  "status": "final",
+  "code": {"coding": [{"system": "http://loinc.org", "code": "4548-4"}]},
+  "contained": [
+    {
+      "resourceType": "Patient",
+      "id": "p-inline",
+      "name": [{"family": "HiddenName", "given": ["Alice"]}],
+      "telecom": [{"system": "phone", "value": "555-0142"}],
+      "birthDate": "1932-08-19",
+      "address": [{"line": ["99 Secret Ct"], "city": "HiddenCity", "state": "WY", "postalCode": "82190"}],
+      "contact": [{"name": {"family": "KinName"}}]
+    },
+    {
+      "resourceType": "Person",
+      "id": "per-inline",
+      "name": [{"family": "PersonSecret"}],
+      "telecom": [{"system": "email", "value": "person@example.org"}]
+    }
+  ],
+  "subject": {"reference": "#p-inline", "display": "Alice HiddenName"}
+}
+"""
+    let out = deidentify_safe_harbor(obs_with_contained)
+    assert !out.contains("HiddenName")
+    assert !out.contains("Alice")
+    assert !out.contains("PersonSecret")
+    assert !out.contains("person@example.org")
+    assert !out.contains("555-0142")
+    assert !out.contains("99 Secret Ct")
+    assert !out.contains("HiddenCity")
+    assert !out.contains("82190")
+    assert !out.contains("KinName")
+    assert out.contains("\"postalCode\":\"000\"")
+    assert out.contains("\"birthDate\":\"1937\"")
+    assert out.contains("\"age90PlusRedacted\":true")
+}
+
+test "deidentify_reference_display_identifier_object_and_abs_url" {
+    let cond = """
+{
+  "resourceType": "Condition",
+  "id": "c-ref",
+  "subject": {
+    "reference": "https://ehr.example.org/fhir/Patient/MRN-884210",
+    "display": "Jane Synthetic",
+    "identifier": {
+      "system": "http://example.org/mrn",
+      "value": "MRN-884210",
+      "period": {"start": "2023-07-04", "end": "2025-11-22"}
+    }
+  },
+  "code": {"coding": [{"system": "http://snomed.info/sct", "code": "44054006", "display": "Type 2 diabetes mellitus"}]}
+}
+"""
+    let out = deidentify_safe_harbor(cond)
+    assert !out.contains("ehr.example.org")
+    assert !out.contains("MRN-884210")
+    assert !out.contains("Jane Synthetic")
+    assert !out.contains("2023-07-04")
+    assert !out.contains("2025-11-22")
+    // External absolute URL not in a Bundle is dropped cleanly; identifier keeps Reference valid R4
+    assert !out.contains("\"reference\"")
+    assert out.contains("\"start\":\"2023\"")
+    assert out.contains("\"end\":\"2025\"")
+    // Clinical Coding.display must be preserved!
+    assert out.contains("Type 2 diabetes mellitus")
+    let cur = std.json.Cursor.new(std.bytes.of_str(out).view_of())
+    let res_raw = cur.field("resource")?.raw()?
+    let val = validate_fhir_resource_bytes(res_raw)
+    assert val.valid
+    assert val.error_count == 0u64
+}
+
+test "deidentify_display_only_reference_strips_names_and_passes_fhir_validate" {
+    let obs = """
+{
+  "resourceType": "Observation",
+  "id": "obs-disp",
+  "status": "final",
+  "code": {"coding": [{"system": "http://loinc.org", "code": "4548-4", "display": "Hemoglobin A1c"}]},
+  "subject": {"display": "Jane Synthetic"},
+  "performer": [{"display": "Dr. Alex Fakename"}]
+}
+"""
+    let out = deidentify_safe_harbor(obs)
+    assert !out.contains("Jane Synthetic")
+    assert !out.contains("Dr. Alex Fakename")
+    assert out.contains("Hemoglobin A1c")
+    assert out.contains("\"display\":\"[REDACTED]\"")
+    assert out.contains("\"redactionCount\":2")
+    let cur = std.json.Cursor.new(std.bytes.of_str(out).view_of())
+    let res_raw = cur.field("resource")?.raw()?
+    let val = validate_fhir_resource_bytes(res_raw)
+    assert val.valid
+    assert val.error_count == 0u64
+}
+
+test "deidentify_geolocation_extension_and_location_position_stripped" {
+    let bundle = """
+{
+  "resourceType": "Bundle",
+  "type": "collection",
+  "entry": [
+    {
+      "resource": {
+        "resourceType": "Patient",
+        "id": "p-geo",
+        "address": [
+          {
+            "state": "VT",
+            "postalCode": "05401",
+            "extension": [
+              {
+                "url": "http://hl7.org/fhir/StructureDefinition/geolocation",
+                "extension": [
+                  {"url": "latitude", "valueDecimal": 43.123456},
+                  {"url": "longitude", "valueDecimal": -72.123456}
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Location",
+        "id": "loc-1",
+        "position": {"longitude": -95.9345, "latitude": 41.2565, "altitude": 332.0}
+      }
+    }
+  ]
+}
+"""
+    let out = deidentify_safe_harbor(bundle)
+    assert !out.contains("43.123456")
+    assert !out.contains("-72.123456")
+    assert !out.contains("-95.9345")
+    assert !out.contains("41.2565")
+    assert out.contains("SH-02-GEO")
+    assert out.contains("\"postalCode\":\"054\"")
+}
+
+test "deidentify_mothers_maiden_name_and_human_name_contact_extensions" {
+    let pat = """
+{
+  "resourceType": "Patient",
+  "id": "pat-ext-pii",
+  "extension": [
+    {"url": "http://hl7.org/fhir/StructureDefinition/patient-mothersMaidenName", "valueString": "Fakemaiden"},
+    {"url": "http://example.org/ext/alt-name", "valueHumanName": {"family": "AliasSecret", "given": ["Pat"]}},
+    {"url": "http://example.org/ext/alt-phone", "valueContactPoint": {"system": "phone", "value": "555-0191"}},
+    {"url": "http://example.org/ext/clinical-cohort", "valueCode": "arm-A"}
+  ]
+}
+"""
+    let out = deidentify_safe_harbor(pat)
+    assert !out.contains("Fakemaiden")
+    assert !out.contains("AliasSecret")
+    assert !out.contains("555-0191")
+    assert out.contains("arm-A")
+}
+
+test "deidentify_diagnostic_report_conclusion_valueString_and_presentedForm" {
+    let dr = """
+{
+  "resourceType": "DiagnosticReport",
+  "id": "dr-pii",
+  "status": "final",
+  "code": {"coding": [{"system": "http://loinc.org", "code": "24323-8"}]},
+  "conclusion": "Call 555-0199 or email report.synth@example.org for SSN 900-12-3456.",
+  "presentedForm": [
+    {
+      "contentType": "application/pdf",
+      "title": "Jane Synthetic Lab Report.pdf",
+      "data": "JVBERi0xLjQKJUZBS0UtUERGLVBBWUxPQUQ=",
+      "url": "https://files.example.org/reports/123.pdf",
+      "creation": "2026-06-11T10:00:00Z"
+    }
+  ]
+}
+"""
+    let out = deidentify_safe_harbor(dr)
+    assert !out.contains("555-0199")
+    assert !out.contains("report.synth@example.org")
+    assert !out.contains("900-12-3456")
+    assert !out.contains("Jane Synthetic")
+    assert !out.contains("JVBERi0xLjQK")
+    assert !out.contains("files.example.org")
+    assert !out.contains("2026-06-11")
+    assert out.contains("\"creation\":\"2026\"")
+    assert out.contains("\"title\":\"[REDACTED]\"")
+
+    let obs_vs = """
+{"resourceType":"Observation","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"4548-4"}]},"valueString":"Patient email obs.synth@example.org phone (402)555-0177"}
+"""
+    let out_obs = deidentify_safe_harbor(obs_vs)
+    assert !out_obs.contains("obs.synth@example.org")
+    assert !out_obs.contains("(402)")
+    assert !out_obs.contains("555-0177")
+}
+
+test "deidentify_bundle_abs_urls_preserve_links_and_pass_fhir_validate" {
+    let abs_bundle = """
+{
+  "resourceType": "Bundle",
+  "type": "document",
+  "timestamp": "2026-06-15T14:30:00Z",
+  "entry": [
+    {
+      "fullUrl": "https://ehr.example.org/fhir/Patient/p1",
+      "resource": {
+        "resourceType": "Patient",
+        "id": "p1",
+        "name": [{"family": "Synthetic"}],
+        "gender": "female",
+        "birthDate": "1934-05-14"
+      }
+    },
+    {
+      "fullUrl": "https://ehr.example.org/fhir/Observation/o1",
+      "resource": {
+        "resourceType": "Observation",
+        "id": "o1",
+        "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "4548-4"}]},
+        "subject": {"reference": "https://ehr.example.org/fhir/Patient/p1", "display": "Synthetic"}
+      }
+    }
+  ]
+}
+"""
+    let deid_json = deidentify_safe_harbor(abs_bundle)
+    assert !deid_json.contains("ehr.example.org")
+    assert !deid_json.contains("Synthetic")
+    // Extract the cleaned `resource` object and confirm it passes FHIR R4 validation with 0 errors!
+    let cur = std.json.Cursor.new(std.bytes.of_str(deid_json).view_of())
+    let res_raw = cur.field("resource")?.raw()?
+    let val = validate_fhir_resource_bytes(res_raw)
+    assert val.valid
+    assert val.error_count == 0u64
+    assert val.warning_count == 0u64
+    // Confirm the two distinct URLs mapped to two distinct RFC 4122 urn:uuid values
+    let res_str = std.text.from_utf8_slice(res_raw)?
+    let p_cur = std.json.Cursor.new(std.bytes.of_str(res_str).view_of())
+    let entries = p_cur.field("entry")?
+    let e0 = entries.index(0u64)?
+    let e1 = entries.index(1u64)?
+    let u0 = e0.field("fullUrl")?.as_str()?
+    let u1 = e1.field("fullUrl")?.as_str()?
+    let ref0 = e1.field("resource")?.field("subject")?.field("reference")?.as_str()?
+    assert u0.starts_with("urn:uuid:")
+    assert u1.starts_with("urn:uuid:")
+    assert u0 != u1
+    assert ref0 == u0
+}
+
+test "deidentify_org_contact_and_subscriber_serial_dates" {
+    let doc = """
+{
+  "resourceType": "Organization",
+  "id": "org-1",
+  "contact": [
+    {
+      "name": {"family": "ContactSecret", "given": ["Sam"]},
+      "telecom": [{"system": "phone", "value": "555-0155"}]
+    }
+  ],
+  "subscriberId": "SUB-998877",
+  "serialNumber": "SN-445566",
+  "whenHandedOver": "2026-04-02T12:00:00Z",
+  "dateAsserted": "2026-03-19"
+}
+"""
+    let out = deidentify_safe_harbor(doc)
+    assert !out.contains("ContactSecret")
+    assert !out.contains("555-0155")
+    assert !out.contains("SUB-998877")
+    assert !out.contains("SN-445566")
+    assert !out.contains("2026-04-02")
+    assert !out.contains("2026-03-19")
+    assert out.contains("\"whenHandedOver\":\"2026\"")
+    assert out.contains("\"dateAsserted\":\"2026\"")
+}
+
+test "deidentify_fail_closed_dates_everywhere_including_arrays" {
+    let doc = """
+{
+  "resourceType": "Bundle",
+  "type": "collection",
+  "entry": [
+    {
+      "resource": {
+        "resourceType": "ImagingStudy",
+        "id": "img-1",
+        "started": "2026-04-12T15:30:00Z"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Consent",
+        "id": "con-1",
+        "dateTime": "2026-02-18"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "MedicationRequest",
+        "id": "mr-1",
+        "status": "active",
+        "intent": "order",
+        "dosageInstruction": [
+          {
+            "timing": {
+              "event": ["2026-05-01T08:00:00Z", "2026-05-02T08:00:00Z"]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
+"""
+    let out = deidentify_safe_harbor(doc)
+    assert !out.contains("2026-04-12")
+    assert !out.contains("2026-02-18")
+    assert !out.contains("2026-05-01")
+    assert !out.contains("2026-05-02")
+    assert out.contains("\"started\":\"2026\"")
+    assert out.contains("\"dateTime\":\"2026\"")
+    assert out.contains("\"event\":[\"2026\",\"2026\"]")
+}
+
+test "deidentify_fail_closed_identifiers_and_coverage_display_refs" {
+    let doc = """
+{
+  "resourceType": "Bundle",
+  "type": "collection",
+  "entry": [
+    {
+      "resource": {
+        "resourceType": "Specimen",
+        "id": "spec-1",
+        "accessionIdentifier": {"system": "http://lab.example.org/acc", "value": "ACC-771234", "period": {"start": "2025-07-09"}}
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Patient",
+        "id": "p-idext",
+        "extension": [
+          {"url": "http://example.org/ext/alt-id", "valueIdentifier": {"system": "http://example.org/alt", "value": "ALT-998811"}}
+        ]
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Coverage",
+        "id": "cov-1",
+        "beneficiary": {"display": "Jane Synthetic"},
+        "subscriber": {"display": "Alex Synthetic"},
+        "policyHolder": {"display": "Taylor Synthetic"},
+        "type": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "HIP", "display": "health insurance plan policy"}]}
+      }
+    }
+  ]
+}
+"""
+    let out = deidentify_safe_harbor(doc)
+    assert !out.contains("ACC-771234")
+    assert !out.contains("2025-07-09")
+    assert !out.contains("ALT-998811")
+    assert !out.contains("Jane Synthetic")
+    assert !out.contains("Alex Synthetic")
+    assert !out.contains("Taylor Synthetic")
+    // Clinical Coding.display MUST be preserved
+    assert out.contains("health insurance plan policy")
+}
+
+test "deidentify_attachment_without_content_type_address_underscore_and_bundle_link" {
+    let doc = """
+{
+  "resourceType": "Bundle",
+  "type": "searchset",
+  "link": [
+    {"relation": "self", "url": "https://ehr.example.org/fhir/Patient?name=Jane+Synthetic&birthdate=1934-05-14"}
+  ],
+  "entry": [
+    {
+      "resource": {
+        "resourceType": "Patient",
+        "id": "p-ul",
+        "address": [
+          {
+            "state": "NH",
+            "postalCode": "03601",
+            "_line": [{"extension": [{"url": "http://hl7.org/fhir/StructureDefinition/iso21090-ADXP-streetName", "valueString": "Evergreen Synthetic"}]}]
+          }
+        ],
+        "text": {
+          "status": "generated",
+          "div": "<div xmlns=\\"http://www.w3.org/1999/xhtml\\">Clean narrative with portal https://portal.example.org/p/1</div>"
+        }
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "DocumentReference",
+        "id": "doc-1",
+        "content": [
+          {
+            "attachment": {
+              "title": "Jane Synthetic Discharge.pdf",
+              "data": "JVBERi0xLjQK",
+              "url": "https://files.example.org/doc/1.pdf"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
+"""
+    let out = deidentify_safe_harbor(doc)
+    assert !out.contains("Jane+Synthetic")
+    assert !out.contains("1934-05-14")
+    assert !out.contains("Evergreen Synthetic")
+    assert !out.contains("Jane Synthetic Discharge.pdf")
+    assert !out.contains("JVBERi0xLjQK")
+    assert !out.contains("files.example.org")
+    assert !out.contains("portal.example.org")
+    // Valid FHIR R4 XHTML namespace MUST be preserved
+    assert out.contains("http://www.w3.org/1999/xhtml")
+    assert out.contains("\"url\":\"[REDACTED-URL]\"")
+}
+
+test "deidentify_author_string_and_onset_age_over_89" {
+    let doc = """
+{
+  "resourceType": "Condition",
+  "id": "c-age",
+  "subject": {"reference": "Patient/p1"},
+  "onsetAge": {"value": 92, "unit": "years", "system": "http://unitsofmeasure.org", "code": "a"},
+  "abatementAge": {"value": 94},
+  "note": [{"authorString": "Dr. Pat Clinician", "text": "Routine note"}]
+}
+"""
+    let out = deidentify_safe_harbor(doc)
+    assert !out.contains("Dr. Pat Clinician")
+    assert !out.contains("\"value\":92")
+    assert !out.contains("\"value\":94")
+    assert out.contains("\"value\":89")
+    assert out.contains("\"age90PlusRedacted\":true")
+}
+
+test "deeply_nested_120_level_json_returns_clean_error_without_trap" {
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    let i: u64 = 0u64
+    while i < 120u64 {
+        buf.push_str("{\"a\":")
+        i += 1u64
+    }
+    buf.push_str("1")
+    let j: u64 = 0u64
+    while j < 120u64 {
+        buf.push_byte(125u8)
+        j += 1u64
+    }
+    let deep_json = buf.to_str()?
+    let val = validate_fhir_resource(deep_json)
+    assert !val.valid
+    assert val.error_count == 1u64
+    let deid = deidentify_safe_harbor(deep_json)
+    assert deid.contains("Maximum JSON nesting depth (64) exceeded")
+    assert deid.contains("\"resource\":null")
+}
+
+test "deidentify_query_strings_on_request_url_ifNoneExist_and_conditional_ref" {
+    let tx = """
+{
+  "resourceType": "Bundle",
+  "type": "transaction",
+  "entry": [
+    {
+      "request": {
+        "method": "POST",
+        "url": "Patient?identifier=http://example.org/mrn|MRN-884210&birthdate=1934-05-14",
+        "ifNoneExist": "identifier=http://example.org/mrn|MRN-884210",
+        "ifModifiedSince": "2026-04-12T10:00:00Z"
+      },
+      "resource": {
+        "resourceType": "Observation",
+        "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "4548-4"}]},
+        "subject": {"reference": "Patient?identifier=MRN-884210"}
+      }
+    }
+  ]
+}
+"""
+    let out = deidentify_safe_harbor(tx)
+    assert !out.contains("MRN-884210")
+    assert !out.contains("1934-05-14")
+    assert !out.contains("2026-04-12")
+    assert out.contains("\"url\":\"Patient\"")
+    assert out.contains("\"ifNoneExist\":\"[REDACTED]\"")
+    // Optional R4 instant `ifModifiedSince` is omitted cleanly in YearOnly mode (never invalid string)
+    assert !out.contains("\"ifModifiedSince\"")
+    // Conditional subject.reference is dropped and replaced with valid display: "[REDACTED]"
+    assert !out.contains("\"reference\":")
+    assert out.contains("\"display\":\"[REDACTED]\"")
+    let cur = std.json.Cursor.new(std.bytes.of_str(out).view_of())
+    let res_raw = cur.field("resource")?.raw()?
+    let val = validate_fhir_resource_bytes(res_raw)
+    assert val.valid
+    assert val.error_count == 0u64
+}
+
+test "deidentify_embedded_dates_and_strict_vs_research_text_div" {
+    let note_txt = "Admitted on 2026-04-15 and seen 05/14/1934 (ref 2026-05-01T08:30:00Z)."
+    let red = redact_free_text(note_txt)
+    assert red.date_count == 3u64
+    assert !red.text.contains("2026-04-15")
+    assert !red.text.contains("05/14/1934")
+    assert !red.text.contains("2026-05-01")
+
+    let pat = """
+{"resourceType":"Patient","id":"p-div","text":{"status":"generated","div":"<div xmlns=\\"http://www.w3.org/1999/xhtml\\">Jane Synthetic seen 05/14/2026 at https://portal.example.org/u/1</div>"}}
+"""
+    // Strict mode replaces entire narrative with valid redacted XHTML
+    let strict_out = deidentify_safe_harbor(pat)
+    assert !strict_out.contains("Jane Synthetic")
+    assert !strict_out.contains("05/14/2026")
+    assert !strict_out.contains("portal.example.org")
+    assert strict_out.contains("http://www.w3.org/1999/xhtml")
+    assert strict_out.contains("[REDACTED]</div>")
+
+    // Research mode scrubs embedded dates/URLs while keeping narrative text + XHTML namespace
+    let research_out = provide { ResearchYearOnlyPolicy, CollectingAuditCap } {
+        deidentify_fhir_json(pat)
+    }
+    assert !research_out.contains("05/14/2026")
+    assert !research_out.contains("portal.example.org")
+    assert research_out.contains("http://www.w3.org/1999/xhtml")
+    assert research_out.contains("[REDACTED-DATE]")
+    assert research_out.contains("[REDACTED-URL]")
+}
+
+test "deidentify_locationAddress_identifier_underscore_udi_signature_and_age_range" {
+    let doc = """
+{
+  "resourceType": "Bundle",
+  "type": "collection",
+  "entry": [
+    {
+      "resource": {
+        "resourceType": "Claim",
+        "id": "clm-1",
+        "accident": {
+          "locationAddress": {"line": ["12 Crash Ln"], "city": "Mocktown", "state": "NH", "postalCode": "03601"}
+        }
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Patient",
+        "id": "p-u",
+        "identifier": [
+          {
+            "system": "http://example.org/mrn",
+            "value": "MRN-111",
+            "_value": {"extension": [{"url": "http://hl7.org/fhir/StructureDefinition/rendered-value", "valueString": "MRN-RAW-999"}]}
+          }
+        ],
+        "deceasedAge": {"value": 93, "unit": "years", "code": "a"}
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Device",
+        "id": "dev-1",
+        "distinctIdentifier": "DIST-4422",
+        "udiCarrier": [{"deviceIdentifier": "UDI-DEV-88", "carrierHRF": "(01)00844588003288(17)260101", "carrierAIDC": "QUlEQy1CQVNFNjQ="}]
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Condition",
+        "id": "cond-rng",
+        "subject": {"reference": "Patient/p-u"},
+        "onsetRange": {"low": {"value": 91, "code": "a"}, "high": {"value": 95, "code": "a"}},
+        "ageAge": {"value": 92, "code": "a"}
+      }
+    }
+  ],
+  "signature": [{"when": "2026-04-01T12:00:00Z", "who": {"display": "Dr. Signer"}, "data": "U0lHTkFUVVJFLUJBU0U2NA=="}]
+}
+"""
+    let out = deidentify_safe_harbor(doc)
+    assert !out.contains("12 Crash Ln")
+    assert !out.contains("Mocktown")
+    assert !out.contains("03601")
+    assert !out.contains("MRN-111")
+    assert !out.contains("MRN-RAW-999")
+    assert !out.contains("DIST-4422")
+    assert !out.contains("UDI-DEV-88")
+    assert !out.contains("00844588003288")
+    assert !out.contains("QUlEQy1CQVNFNjQ=")
+    assert !out.contains("U0lHTkFUVVJFLUJBU0U2NA==")
+    assert !out.contains("Dr. Signer")
+    assert !out.contains("\"value\":93")
+    assert !out.contains("\"value\":91")
+    assert !out.contains("\"value\":95")
+    assert !out.contains("\"value\":92")
+    assert out.contains("\"postalCode\":\"000\"")
+    assert out.contains("\"value\":89")
+    assert out.contains("\"age90PlusRedacted\":true")
+}
+
+test "deidentify_all_date_keys_and_object_addresses" {
+    let doc = """
+{
+  "resourceType": "Patient",
+  "id": "pat-ext",
+  "meta": {"lastUpdated": "2026-08-14T16:45:12Z"},
+  "birthDate": "1980-04-22",
+  "extension": [
+    {"url": "http://hl7.org/fhir/StructureDefinition/patient-birthTime", "valueDateTime": "1980-04-22T07:15:00Z"},
+    {"url": "http://hl7.org/fhir/StructureDefinition/patient-birthPlace", "valueAddress": {"line": ["12 Birth St"], "city": "BirthCity", "state": "VT", "postalCode": "05901"}}
+  ],
+  "note": [{"time": "2026-05-01T10:00:00Z", "text": "Follow-up call (402)555-0123"}],
+  "performedDateTime": "2025-09-12T08:00:00Z",
+  "occurrenceDateTime": "2025-10-03",
+  "effectiveInstant": "2025-11-01T12:34:56.789Z",
+  "location": {"address": {"line": ["500 Clinic Way"], "city": "ClinicTown", "state": "ME", "postalCode": "04101"}}
+}
+"""
+    let out = deidentify_safe_harbor(doc)
+    assert !out.contains("2026-08-14")
+    assert !out.contains("07:15:00")
+    assert !out.contains("12 Birth St")
+    assert !out.contains("BirthCity")
+    assert !out.contains("05901")
+    assert !out.contains("2026-05-01")
+    assert !out.contains("(402)")
+    assert !out.contains("555-0123")
+    assert !out.contains("2025-09-12")
+    assert !out.contains("2025-10-03")
+    assert !out.contains("2025-11-01")
+    assert !out.contains("500 Clinic Way")
+    assert !out.contains("ClinicTown")
+    assert !out.contains("04101")
+    // Optional FHIR R4 instants (`meta.lastUpdated`, `effectiveInstant`) are omitted cleanly in YearOnly mode (never invalid "2026")
+    assert !out.contains("\"lastUpdated\"")
+    assert !out.contains("\"effectiveInstant\"")
+    assert out.contains("SH-03-INSTANT")
+    assert out.contains("\"postalCode\":\"000\"")
+    assert out.contains("\"postalCode\":\"041\"")
+    let cur = std.json.Cursor.new(std.bytes.of_str(out).view_of())
+    let res_raw = cur.field("resource")?.raw()?
+    let val = validate_fhir_resource_bytes(res_raw)
+    assert val.valid
+    assert val.error_count == 0u64
+}
+
+test "deidentify_type_agnostic_scalars_and_bare_strings" {
+    let doc = """
+{
+  "resourceType": "Bundle",
+  "type": "collection",
+  "entry": [
+    {
+      "resource": {
+        "resourceType": "Patient",
+        "id": "p-scalar",
+        "identifier": [
+          {"system": "http://example.org/mrn", "value": 884210},
+          "MRN-BARE-STRING",
+          991122
+        ],
+        "address": ["742 Evergreen Bare Ln"]
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Device",
+        "id": "d-scalar",
+        "serialNumber": 55443322,
+        "distinctIdentifier": 776655,
+        "subscriberId": 112233,
+        "locationAddress": "100 Bare Office Way"
+      }
+    }
+  ]
+}
+"""
+    let out = deidentify_safe_harbor(doc)
+    assert !out.contains("884210")
+    assert !out.contains("MRN-BARE-STRING")
+    assert !out.contains("991122")
+    assert !out.contains("742 Evergreen")
+    assert !out.contains("55443322")
+    assert !out.contains("776655")
+    assert !out.contains("112233")
+    assert !out.contains("100 Bare Office")
+    assert out.contains("\"value\":\"[REDACTED]\"")
+    assert out.contains("\"serialNumber\":\"[REDACTED]\"")
+    assert out.contains("\"distinctIdentifier\":\"[REDACTED]\"")
+    assert out.contains("\"subscriberId\":\"[REDACTED]\"")
+    assert out.contains("\"locationAddress\":\"[REDACTED]\"")
+}
+
+test "deidentify_iso_datetime_without_seconds_in_free_text" {
+    let dr = """
+{
+  "resourceType": "DiagnosticReport",
+  "id": "dr-nosec",
+  "status": "final",
+  "code": {"coding": [{"system": "http://loinc.org", "code": "24323-8"}]},
+  "conclusion": "Collected 2026-04-15T10:30Z and reviewed 2026-04-16T14:45-05:00."
+}
+"""
+    let out = deidentify_safe_harbor(dr)
+    assert !out.contains("2026-04-15")
+    assert !out.contains("10:30Z")
+    assert !out.contains("2026-04-16")
+    assert !out.contains("14:45-05:00")
+    assert out.contains("Collected [REDACTED-DATE] and reviewed [REDACTED-DATE].")
+}
+
+test "deidentify_external_bundle_ref_dropped_to_valid_display_while_internal_preserved" {
+    let col = """
+{
+  "resourceType": "Bundle",
+  "type": "collection",
+  "timestamp": "2026-06-15T14:30:00Z",
+  "entry": [
+    {
+      "fullUrl": "https://ehr.example.org/fhir/Patient/p1",
+      "resource": {"resourceType": "Patient", "id": "p1", "gender": "female"}
+    },
+    {
+      "fullUrl": "https://ehr.example.org/fhir/Observation/o1",
+      "resource": {
+        "resourceType": "Observation",
+        "id": "o1",
+        "status": "final",
+        "issued": "2026-06-15T15:00:00Z",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "4548-4"}]},
+        "subject": {"reference": "https://ehr.example.org/fhir/Patient/p1"},
+        "encounter": {"reference": "https://external.example.org/fhir/Encounter/enc-999"}
+      }
+    }
+  ]
+}
+"""
+    let out = deidentify_safe_harbor(col)
+    assert !out.contains("ehr.example.org")
+    assert !out.contains("external.example.org")
+    assert !out.contains("enc-999")
+    assert !out.contains("\"timestamp\"")
+    assert !out.contains("\"issued\"")
+    assert out.contains("\"encounter\":{\"display\":\"[REDACTED]\"}")
+    let cur = std.json.Cursor.new(std.bytes.of_str(out).view_of())
+    let res_raw = cur.field("resource")?.raw()?
+    let val = validate_fhir_resource_bytes(res_raw)
+    assert val.valid
+    assert val.error_count == 0u64
+}
+
+test "validate_strict_instant_display_only_coding_warning_and_tx_conditional_refs" {
+    assert is_valid_iso8601_instant("2026-06-15T14:30:00Z")
+    assert is_valid_iso8601_instant("2026-06-15T14:30:00.250-05:00")
+    assert !is_valid_iso8601_instant("2026")
+    assert !is_valid_iso8601_instant("2026-06-15")
+    assert !is_valid_iso8601_instant("2026-06-15T14:30Z")
+
+    // Year-only instant must fail validator on Bundle.timestamp, Observation.issued, and meta.lastUpdated
+    let bad_inst = """
+{"resourceType":"Bundle","type":"collection","timestamp":"2026","meta":{"lastUpdated":"2026"},"entry":[{"resource":{"resourceType":"Observation","status":"final","issued":"2026","code":{"coding":[{"system":"http://loinc.org","code":"4548-4"}]}}}]}
+"""
+    let r_inst = validate_fhir_resource(bad_inst)
+    assert !r_inst.valid
+    assert r_inst.error_count == 3u64
+
+    // Display-only Coding emits Warning (not Error)
+    let disp_coding = """
+{"resourceType":"Observation","status":"final","code":{"coding":[{"display":"Local lab panel"}]}}
+"""
+    let r_disp = validate_fhir_resource(disp_coding)
+    assert r_disp.valid
+    assert r_disp.error_count == 0u64
+    assert r_disp.warning_count == 1u64
+
+    // Conditional references allowed in transaction/batch Bundles, rejected in document Bundles
+    let tx_cond = """
+{"resourceType":"Bundle","type":"transaction","entry":[{"resource":{"resourceType":"Observation","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"4548-4"}]},"subject":{"reference":"Patient?identifier=http://example.org/mrn|123"}}}]}
+"""
+    let r_tx = validate_fhir_resource(tx_cond)
+    assert r_tx.valid
+    assert r_tx.error_count == 0u64
+
+    let doc_cond = """
+{"resourceType":"Bundle","type":"document","entry":[{"resource":{"resourceType":"Observation","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"4548-4"}]},"subject":{"reference":"Patient?identifier=123"}}}]}
+"""
+    let r_doc = validate_fhir_resource(doc_cond)
+    assert !r_doc.valid
+    assert r_doc.error_count == 1u64
+
+    // DateShift mode preserves valid shifted instant timestamps
+    let shifted_dr = provide { DateShiftPolicy(2027u64, 5i64), CollectingAuditCap } {
+        deidentify_fhir_json(SYNTH_DIAGREPORT)
+    }
+    assert shifted_dr.contains("\"issued\":\"2026-06-15T11:00:00Z\"")
+    let scur = std.json.Cursor.new(std.bytes.of_str(shifted_dr).view_of())
+    let sraw = scur.field("resource")?.raw()?
+    assert validate_fhir_resource_bytes(sraw).valid
+}
+
+test "deidentify_star_attachment_media_content_url_title_bundle_instants_and_empty_pruning" {
+    let doc = """
+{
+  "resourceType": "Bundle",
+  "type": "collection",
+  "signature": [{"when": "2026-04-01T12:00:00Z", "who": {"display": "Dr. Signer"}, "data": "U0lHTkFUVVJF"}],
+  "entry": [
+    {
+      "response": {"status": "200 OK", "lastModified": "2026-06-15T14:30:00Z"},
+      "resource": {
+        "resourceType": "Patient",
+        "id": "p-prune",
+        "meta": {"lastUpdated": "2026-06-15T14:30:00Z"},
+        "gender": "female",
+        "extension": [
+          {"url": "http://hl7.org/fhir/StructureDefinition/patient-mothersMaidenName", "valueString": "MaidenOnly"}
+        ],
+        "address": [
+          {"line": ["100 Only Street"], "city": "OnlyCity"}
+        ]
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Media",
+        "id": "med-1",
+        "content": {"url": "https://files.example.org/scan.jpg", "title": "Jane Synthetic Photo.jpg"}
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Communication",
+        "id": "comm-1",
+        "payload": [
+          {"contentAttachment": {"url": "https://files.example.org/msg.pdf", "data": "RkFLRQ==", "title": "Jane Message.pdf"}}
+        ]
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Consent",
+        "id": "con-att",
+        "sourceAttachment": {"url": "https://files.example.org/consent.pdf", "data": "Q09OU0VOVA==", "title": "Jane Consent.pdf"}
+      }
+    }
+  ]
+}
+"""
+    let out = deidentify_safe_harbor(doc)
+    assert !out.contains("Dr. Signer")
+    assert !out.contains("U0lHTkFUVVJF")
+    assert !out.contains("\"signature\"")
+    assert !out.contains("\"lastModified\"")
+    assert !out.contains("\"lastUpdated\"")
+    assert !out.contains("MaidenOnly")
+    assert !out.contains("100 Only Street")
+    assert !out.contains("OnlyCity")
+    assert !out.contains("files.example.org")
+    assert !out.contains("Jane Synthetic Photo")
+    assert !out.contains("Jane Message")
+    assert !out.contains("Jane Consent")
+    assert !out.contains("RkFLRQ==")
+    assert !out.contains("Q09OU0VOVA==")
+    // Empty containers (`meta`, `extension`, `address`) MUST be pruned completely — zero `{}` or `[]`
+    let cur = std.json.Cursor.new(std.bytes.of_str(out).view_of())
+    let res_raw = cur.field("resource")?.raw()?
+    let res_str = std.text.from_utf8_slice(res_raw)?
+    assert !res_str.contains("\"meta\"")
+    assert !res_str.contains("\"extension\"")
+    assert !res_str.contains("\"address\"")
+    assert !res_str.contains("{}")
+    assert !res_str.contains("[]")
+    // Verify Media.content, contentAttachment, and sourceAttachment redacted title to "[REDACTED]"
+    assert res_str.contains("\"title\":\"[REDACTED]\"")
+    // Core Bundle + Patient entry must validate cleanly
+    let val = validate_fhir_resource_bytes(res_raw)
+    assert val.valid
+    assert val.error_count == 0u64
+}
+
+test "deidentify_age90_cap_on_all_clinical_dates_and_effectiveInstant_omission_and_validation" {
+    // 1. Condition.onsetDateTime and onsetPeriod <= ref_year - 90 capped in both YearOnly and DateShift modes
+    let cond_old = """
+{
+  "resourceType": "Condition",
+  "id": "c-old",
+  "subject": {"reference": "Patient/p1"},
+  "onsetDateTime": "1934-05-14",
+  "onsetPeriod": {"start": "1932-08-01", "end": "1936-11-20"}
+}
+"""
+    let out_yr = deidentify_safe_harbor(cond_old)
+    assert !out_yr.contains("1934")
+    assert !out_yr.contains("1932")
+    assert !out_yr.contains("1936")
+    assert out_yr.contains("\"onsetDateTime\":\"1937\"")
+    assert out_yr.contains("\"start\":\"1937\"")
+    assert out_yr.contains("\"end\":\"1937\"")
+    assert out_yr.contains("\"age90PlusRedacted\":true")
+    assert out_yr.contains("SH-03-AGE90")
+
+    let out_shift = provide { DateShiftPolicy(2027u64, 15i64), CollectingAuditCap } {
+        deidentify_fhir_json(cond_old)
+    }
+    assert !out_shift.contains("1934")
+    assert out_shift.contains("\"onsetDateTime\":\"1937\"")
+    assert out_shift.contains("\"age90PlusRedacted\":true")
+
+    // 2. Observation.effectiveInstant omitted in YearOnly mode and strictly validated by fhir_validate
+    let obs_inst = """
+{
+  "resourceType": "Observation",
+  "id": "obs-inst",
+  "status": "final",
+  "code": {"coding": [{"system": "http://loinc.org", "code": "4548-4"}]},
+  "effectiveInstant": "2026-04-15T10:30:00Z",
+  "extension": [{"url": "http://example.org/ext/ts", "valueInstant": "2026-04-15T10:30:00Z"}]
+}
+"""
+    assert validate_fhir_resource(obs_inst).valid
+    let out_inst = deidentify_safe_harbor(obs_inst)
+    assert !out_inst.contains("\"effectiveInstant\"")
+    assert !out_inst.contains("\"valueInstant\"")
+    assert out_inst.contains("SH-03-INSTANT")
+    let cur = std.json.Cursor.new(std.bytes.of_str(out_inst).view_of())
+    let res_raw = cur.field("resource")?.raw()?
+    assert validate_fhir_resource_bytes(res_raw).valid
+
+    // Year-only effectiveInstant must be rejected by validator
+    let bad_eff_inst = """
+{"resourceType":"Observation","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"4548-4"}]},"effectiveInstant":"2026"}
+"""
+    let r_bad = validate_fhir_resource(bad_eff_inst)
+    assert !r_bad.valid
+    assert r_bad.error_count == 1u64
+}
+
+test "deidentify_ref_year_2025_caps_age_over_89_to_1935" {
+    provide { SafeHarborRefYearPolicy(2025u64), CollectingAuditCap } {
+        let out = deidentify_fhir_json(SYNTH_PATIENT_AGE92_LOWPOP)
+        assert out.contains("\"birthDate\":\"1935\"")
+        assert out.contains("\"age90PlusRedacted\":true")
+        assert out.contains("SH-03-AGE90")
+    }
+}
+
+test "deidentify_research_year_only_and_noop_audit_layer" {
+    provide { ResearchYearOnlyPolicy, NoopAuditCap } {
+        let out = deidentify_fhir_json(SYNTH_PATIENT_AGE92_LOWPOP)
+        assert out.contains("\"mode\":\"research_year_only\"")
+        assert out.contains("\"redactionCount\":0")
+        assert !out.contains("900-12-3456")
+        assert !out.contains("jane.synthetic@example.org")
+        assert AuditCap.count() == 0u64
+    }
+}
+
+test "deidentify_date_shift_policy_shifts_clinical_dates" {
+    provide { DateShiftPolicy(2027u64, 15i64), CollectingAuditCap } {
+        let out = deidentify_fhir_json(SYNTH_OBSERVATION_HBA1C)
+        assert out.contains("2026-06-25T09:15:00Z")
+        assert out.contains("\"dateMode\":\"date_shift:15\"")
+    }
+}
+
+test "deidentify_bundle_redacts_http_fullUrl_and_nested_patient" {
+    provide { SafeHarborStrictPolicy, CollectingAuditCap } {
+        let out = deidentify_fhir_json(SYNTH_VALID_BUNDLE)
+        assert !out.contains("Synthetic")
+        assert !out.contains("100 Fake Rd")
+        assert !out.contains("https://example.org/fhir/Patient/pat-synth-92")
+        assert out.contains("\"postalCode\":\"681\"")
+        assert out.contains("\"effectiveDateTime\":\"2026\"")
+        assert out.contains("\"fullUrl\":\"urn:uuid:")
+    }
+}
+
+test "deidentify_output_remains_valid_fhir_r4" {
+    let cleaned_patient = """
+{"resourceType":"Patient","id":"pat-synth-92","active":true,"identifier":[{"system":"http://hl7.org/fhir/sid/us-ssn","value":"[REDACTED]"}],"gender":"female","birthDate":"1937","address":[{"state":"NH","postalCode":"000","country":"US"}],"extension":[{"url":"https://blood-fhir.dev/StructureDefinition/age-90-plus","valueBoolean":true}]}
+"""
+    let r = validate_fhir_resource(cleaned_patient)
+    assert r.valid
+    assert r.error_count == 0u64
+}
+
+test "free_text_scanner_redacts_all_five_pii_classes_including_compact_phone" {
+    let raw = "SSN 900-45-6789 email dr.fake@clinic.example.org phone (402) 555-0123 compact (402)555-0123 alt 555-0177 url https://example.org/chart?id=9 ip 198.51.100.77."
+    let res = redact_free_text(raw)
+    assert res.ssn_count == 1u64
+    assert res.email_count == 1u64
+    assert res.phone_count == 3u64
+    assert res.url_count == 1u64
+    assert res.ip_count == 1u64
+    assert !res.text.contains("900-45-6789")
+    assert !res.text.contains("dr.fake@clinic.example.org")
+    assert !res.text.contains("(402)")
+    assert !res.text.contains("555-0123")
+    assert !res.text.contains("555-0177")
+    assert !res.text.contains("https://example.org")
+    assert !res.text.contains("198.51.100.77")
+    // Exact 13-byte end-of-string compact phone
+    let exact = redact_free_text("(402)555-0123")
+    assert exact.text == "[REDACTED-PHONE]"
+    assert exact.phone_count == 1u64
+}
+
+// ============================================================================
+// 4. Randomized `pkg/verify` Property Checks
+// ============================================================================
+
+priv fn two_digit_str(v: u64) -> str {
+    if v < 10u64 { "0$v" } else { "$v" }
+}
+
+priv fn three_digit_str(v: u64) -> str {
+    if v < 10u64 { "00$v" } else if v < 100u64 { "0$v" } else { "$v" }
+}
+
+priv fn four_digit_str(v: u64) -> str {
+    if v < 10u64 { "000$v" } else if v < 100u64 { "00$v" } else if v < 1000u64 { "0$v" } else { "$v" }
+}
+
+test "verify_property_safe_harbor_never_leaks_pii_or_low_pop_zip" {
+    let low_zips: Vec<str> = [
+        "036", "059", "063", "102", "203", "556", "692", "790",
+        "821", "823", "830", "831", "878", "879", "884", "890", "893",
+    ]
+    verify.property(.{ seed: 202609u64, trials: 150u64, name: "safe_harbor_no_pii_leak" }) { mut t =>
+        let ssn_a = three_digit_str(100u64 + t.pick(899u64))
+        let ssn_b = two_digit_str(10u64 + t.pick(89u64))
+        let ssn_c = four_digit_str(1000u64 + t.pick(8999u64))
+        let ssn = "$ssn_a-$ssn_b-$ssn_c"
+        let user_id = 1000u64 + t.pick(8999u64)
+        let email = "synth$user_id@example.org"
+        let street_num = 100u64 + t.pick(8999u64)
+        let street = "$street_num MockStreet Ave"
+        let z_idx = t.pick(low_zips.len())
+        let low_prefix = low_zips[z_idx]
+        let zip_tail = two_digit_str(t.pick(100u64))
+        let full_zip = "$low_prefix$zip_tail"
+
+        let maiden = "Maiden$user_id"
+        let doc_name = "Dr. Clinician$user_id"
+        let lat = "43.$user_id"
+        let pat_url = "https://ehr.example.org/fhir/Patient/p-$user_id"
+        let dr_url = "https://ehr.example.org/fhir/DiagnosticReport/dr-$user_id"
+
+        let bundle = """
+{"resourceType":"Bundle","type":"document","entry":[{"fullUrl":"$pat_url","resource":{"resourceType":"Patient","id":"p-$user_id","identifier":[{"system":"http://hl7.org/fhir/sid/us-ssn","value":"$ssn"}],"name":[{"family":"Fictional$user_id","given":["Test"]}],"telecom":[{"system":"email","value":"$email"}],"birthDate":"1980-04-12","extension":[{"url":"http://hl7.org/fhir/StructureDefinition/patient-mothersMaidenName","valueString":"$maiden"}],"address":[{"line":["$street"],"city":"MockCity","state":"VT","postalCode":"$full_zip","extension":[{"url":"http://hl7.org/fhir/StructureDefinition/geolocation","extension":[{"url":"latitude","valueDecimal":$lat}]}]}],"text":{"status":"generated","div":"<div>Contact $email SSN $ssn</div>"}}},{"fullUrl":"$dr_url","resource":{"resourceType":"DiagnosticReport","id":"dr-$user_id","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"24323-8"}]},"subject":{"reference":"$pat_url","display":"Fictional$user_id"},"performer":[{"display":"$doc_name"}],"conclusion":"Note email $email SSN $ssn","presentedForm":[{"contentType":"application/pdf","title":"Fictional$user_id.pdf","data":"RkFLRQ=="}]}}]}
+"""
+        let out = deidentify_safe_harbor(bundle)
+        let no_ssn = !out.contains(ssn)
+        let no_email = !out.contains(email)
+        let no_street = !out.contains(street)
+        let no_full_zip = !out.contains(full_zip)
+        let no_maiden = !out.contains(maiden)
+        let no_doc_name = !out.contains(doc_name)
+        let no_lat = !out.contains(lat)
+        let no_b64 = !out.contains("RkFLRQ==")
+        let no_url = !out.contains("ehr.example.org")
+        let zip_mapped = out.contains("\"postalCode\":\"000\"")
+        let valid_after = try {
+            let c = std.json.Cursor.new(std.bytes.of_str(out).view_of())
+            let raw_res = c.field("resource")?.raw()?
+            validate_fhir_resource_bytes(raw_res).valid
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        no_ssn && no_email && no_street && no_full_zip && no_maiden && no_doc_name && no_lat && no_b64 && no_url && zip_mapped && valid_after
+    }
+}
+
+test "verify_property_age_over_89_always_capped_and_flagged" {
+    verify.property(.{ seed: 202690u64, trials: 150u64, name: "age_over_89_capped" }) { mut t =>
+        let ref_year = 2020u64 + t.pick(15u64)
+        let cap_year = ref_year - 90u64
+        let extra = t.pick(30u64)
+        let birth_year = cap_year - extra
+        let month = two_digit_str(1u64 + t.pick(12u64))
+        let day = two_digit_str(1u64 + t.pick(28u64))
+        let bd = "$birth_year-$month-$day"
+        let pat = """
+{"resourceType":"Patient","id":"p-old","birthDate":"$bd","gender":"unknown"}
+"""
+        let want_cap = format_year_4(cap_year)
+        let out = provide { SafeHarborRefYearPolicy(ref_year), CollectingAuditCap } {
+            deidentify_fhir_json(pat)
+        }
+        out.contains("\"birthDate\":\"$want_cap\"") && out.contains("\"age90PlusRedacted\":true")
+    }
+}
+
+test "verify_property_iso8601_calendar_and_leap_year_bounds" {
+    verify.property(.{ seed: 202602u64, trials: 200u64, name: "iso8601_calendar_bounds" }) { mut t =>
+        let year = 1900u64 + t.pick(201u64)
+        let month = 1u64 + t.pick(15u64)
+        let day = 1u64 + t.pick(32u64)
+        let ms = two_digit_str(month)
+        let ds = two_digit_str(day)
+        let s = "$year-$ms-$ds"
+        let expected_valid = if month >= 1u64 && month <= 12u64 {
+            day >= 1u64 && day <= days_in_month(year, month)
+        } else {
+            false
+        }
+        let feb29_ok = is_valid_iso8601_date("$year-02-29") == is_leap_year(year)
+        is_valid_iso8601_date(s) == expected_valid && feb29_ok
+    }
+}

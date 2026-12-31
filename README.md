@@ -1,0 +1,132 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg" />
+  <img src="docs/assets/logo-dark.svg" alt="blood-fhir" width="380" />
+</picture>
+
+A pure-[Blood](https://blood-lang.org) (`v0.0.28`) zero-capability (`caps: []`) **HL7 FHIR R4 Clinical Resource Validator &amp; HIPAA Safe Harbor (45 CFR &sect;164.514(b)(2)) De-Identification Engine** with compile-time algebraic effect policies (`DeidPolicyCap`, `AuditCap`), randomized `pkg/verify` property checks, a native CLI wrapper, and a `0`-import standalone WebAssembly build (`110.6 KiB` Brotli).
+
+[Live Playground](https://mehdifanai.github.io/blood-fhir/) · [Benchmarks](#benchmarks) · [Effect Architecture](docs/ARCHITECTURE.md) · [Quick Start](#quick-start) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+
+<p>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.9.0-c81634" alt="Release v0.9.0" /></a>
+  <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/Blood-0.0.28-c81634" alt="Blood 0.0.28" /></a>
+  <a href="https://github.com/mehdifanai/blood-fhir/actions/workflows/ci.yml"><img src="https://github.com/mehdifanai/blood-fhir/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
+  <a href="https://github.com/mehdifanai/blood-fhir/actions/workflows/blood-scan.yml"><img src="https://github.com/mehdifanai/blood-fhir/actions/workflows/blood-scan.yml/badge.svg?branch=main" alt="Blood Scan" /></a>
+  <a href="docs/blood_fhir.wasm"><img src="https://img.shields.io/badge/WASM-0_host_imports-141312?labelColor=c81634" alt="Zero-import WASM" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-141312" alt="MIT License" /></a>
+</p>
+
+</div>
+
+> [!NOTE]
+> Pre-1.0 (`v0.9.0`) on Blood `v0.0.28`. All fixtures, tests, benchmarks, and playground presets use **100% synthetic data**. Automated Safe Harbor software is a technical safeguard, not a substitute for institutional HIPAA legal review or expert determination under 45 CFR &sect;164.514(b)(1).
+
+---
+
+## Why `blood-fhir`?
+
+Clinical de-identification pipelines handle the highest-sensitivity payloads in software. Traditional validators and redactors rely on runtime discipline to guarantee that a library does not phone home, write temporary files, or leak environment secrets.
+
+`blood-fhir` enforces that boundary **at compile time**:
+
+- **Zero host capabilities on core (`caps: []`):** `package.blood` grants `blood_fhir` zero host capabilities — the Blood compiler refuses any call to `std.sys.Fs`, `std.sys.Net`, `std.sys.Process`, `std.sys.Env`, `std.sys.Clock`, or `std.sys.Stdio`.
+- **Zero-import WebAssembly (`docs/blood_fhir.wasm`):** Compiled with `--opt z --lto full --target wasm32-unknown-unknown --emit cdylib`, producing a `110.6 KiB` Brotli (`113,213 B`; `139.6 KiB` Gzip / `142,998 B`; `335.1 KiB` raw / `343,111 B`) module with **`0` host imports** and two C-ABI exports: `fhir_validate` and `fhir_deidentify`.
+- **Secret-free default &amp; algebraic effect policies:** `service DeidPolicyCap` and `service AuditCap` let callers swap strict Safe Harbor (`SafeHarborStrictPolicy`, `SafeHarborRefYearPolicy`), opt-in keyed pseudonymization (`KeyedSafeHarborPolicy` with a caller-managed secret key — zero hardcoded public salt), research year-only (`ResearchYearOnlyPolicy`), calendar date shifting (`DateShiftPolicy`), and audit ledgers (`CollectingAuditCap` vs `NoopAuditCap`) without host I/O or global mutable state.
+
+<p align="center">
+  <img src="docs/assets/effect_boundary.svg" alt="blood-fhir compile-time zero-capability effect boundary diagram" width="100%" />
+</p>
+
+---
+
+## Capabilities
+
+### 1. HL7 FHIR R4 Validator (`validate_fhir_resource`, `fhir_validate`)
+- Strictly validates RFC 8259 JSON syntax, enforces a `64`-level nesting depth guard (`MAX_JSON_DEPTH`), and rejects trailing non-whitespace tokens after the root value.
+- Validates **`Patient`**, **`Observation`**, **`Condition`**, **`MedicationRequest`**, **`DiagnosticReport`**, and **`Bundle`** respecting official HL7 FHIR R4 cardinalities (`Observation.subject`, `DiagnosticReport.subject`, and `Condition.code` are optional `0..1`; `Reference` accepts `reference`, `identifier`, and/or `display`).
+- Checks canonical R4 value sets (`Observation.status`, `Patient.gender`, `MedicationRequest.status`/`intent`, `Condition` clinical/verification statuses, `Bundle.type`).
+- Enforces strict **ISO-8601 `date`, `dateTime`, and `instant`** validation directly on raw bytes (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`, full `instant` with seconds + timezone on `Bundle.timestamp`, `Observation.issued`, `Observation.effectiveInstant`, `DiagnosticReport.issued`, and `meta.lastUpdated`, Gregorian leap-year rules — accepts `2024-02-29` and `2000-02-29`, rejects `2025-02-29`, `1900-02-29`, `2025-13-01`, and non-ASCII UTF-8 strings safely without trapping).
+- Validates clinical coding systems: **LOINC** (`http://loinc.org`), **SNOMED CT** (`http://snomed.info/sct`), **RxNorm** (`http://www.nlm.nih.gov/research/umls/rxnorm`), and **UCUM** (`http://unitsofmeasure.org`), flagging non-canonical `https://` URIs and display-only `Coding` entries as warnings.
+- Performs two-pass **cross-resource `Bundle.entry` reference integrity checking** — emitting `error` for unresolved internal references in `document`/`message`/`collection` Bundles, `warning` in `searchset`/`history`/`batch`/`transaction` Bundles, and accepting R4 conditional references (`ResourceType?query`) in `transaction`/`batch` Bundles.
+- Returns a structured **`OperationOutcome`-style JSON report** containing standard `resourceType: "OperationOutcome"` and `issue[]` (`severity`, `code`, FHIRPath `expression`, `diagnostics`) alongside convenience summary fields (`valid`, `resourceTypeChecked`, `errorCount`, `warningCount`).
+
+### 2. HIPAA Safe Harbor De-Identification Engine (`deidentify_fhir_json`, `fhir_deidentify`)
+- **Scope (`v0.9.0`):** `v0.9.0` validates the 6 core clinical HL7 FHIR R4 resource types (`Patient`, `Observation`, `Condition`, `MedicationRequest`, `DiagnosticReport`, `Bundle`) and applies fail-closed Safe Harbor &sect;164.514(b)(2) scrubbing across structured clinical resources without emitting empty `{}`/`[]` containers or year-only Bundle/core `instant` fields. Non-core R4 resource types (such as `Appointment`, `Provenance`, or `AuditEvent`) are scrubbed best-effort by the structural fail-closed pass until full resource-specific coverage in `v1.0`.
+- **Structural Fail-Closed Direct Identifier Scrubbing (`contained[]`, `Organization.contact[]`, `Bundle.link[]`, `Bundle.entry.request`):** Detects `resourceType` on every JSON object (`Patient`, `Person`, `RelatedPerson`, `Practitioner`), removing `name`, `authorString`, `telecom`, `photo`, `contact`, `signature` blocks, `patient-mothersMaidenName` extensions, `valueHumanName`/`valueContactPoint` extensions, and `.display` on **all** non-`Coding` objects (redacting display-only References to `"[REDACTED]"` so they remain valid FHIR R4 while preserving clinical `Coding.display`). Strips `?query` parameters on `url` (`Bundle.entry.request.url`), redacts `ifNoneExist` and `Bundle.link[].url`, maps internal Bundle `fullUrl` + matching `Reference.reference` HTTP(S) URLs to consistent per-document RFC 4122 v4 `urn:uuid:...` identifiers, and drops external absolute HTTP(S) or conditional (`?query`) `Reference.reference` values (emitting `"display": "[REDACTED]"` when no `identifier` remains so de-identified Bundles stay valid FHIR R4). Note: secret-free per-document UUIDs are scoped to a single document; do not merge de-identified outputs across runs without supplying a caller-managed secret via `BLOOD_FHIR_SALT_KEY` / `--salt-key` / `KeyedSafeHarborPolicy`.
+- **Geographic Subdivisions &amp; Coordinates (`SH-02`):** Handles `address`, `valueAddress`, and any `*Address` field (e.g., `Claim.accident.locationAddress`) in array, object, or bare-scalar form; strips `line`, `city`, `district`, `text`, `period`, `address.extension` (including `geolocation` latitude/longitude), `_`-prefixed address primitive extensions (`_line`, `_city`, `_postalCode`), and `Location.position`; preserves `state`/`country`; truncates `postalCode` to 3 digits AND maps all **17 official HHS `< 20,000`-population 3-digit ZIP prefixes** (`036, 059, 063, 102, 203, 556, 692, 790, 821, 823, 830, 831, 878, 879, 884, 890, 893`) to `"000"`.
+- **Fail-Closed Secret-Free Identifier &amp; Device Redaction (`SH-07` / `SH-08` / `SH-09` / `SH-13` / `SH-16`):** Type-agnostically scrubs `identifier`, `valueIdentifier`, `*Identifier` (`accessionIdentifier`, `masterIdentifier`, `distinctIdentifier`, `deviceIdentifier`), `Coverage.subscriberId`, `Device.serialNumber`, `udiCarrier` (`carrierHRF`/`carrierAIDC`), and `signature` blocks across objects, arrays, and scalars (strings, numbers, booleans), dropping `_`-prefixed identifier primitive extensions like `_value` and recursively scrubbing `identifier[].period`. Defaults to literal `"[REDACTED]"` with **zero hardcoded public salt**; deterministic SHA-256 pseudonymization (`PSEUDO-<16hex>`) activates only when a caller explicitly supplies a managed secret key (`KeyedSafeHarborPolicy`, CLI `BLOOD_FHIR_SALT_KEY` env var, or `--salt-key`). Logical resource `id` fields are retained to preserve intra-Bundle relative references (`Patient/<id>`); pipelines with identifying logical IDs should remap them upstream.
+- **Fail-Closed Dates, `instant` Fields, Empty-Container Pruning &amp; Ages &gt; 89 (`SH-03`):** Automatically generalizes sub-year ISO-8601 `date`/`dateTime` values across all non-structural strings and string arrays (including `ImagingStudy.started`, `Consent.dateTime`, `timing.event[]`, `note[].time`, `period.start`/`end`, `whenHandedOver`, `dateAsserted`, and `patient-birthTime`) to year-only (or deterministic calendar shift in `DateShiftPolicy`). Optional R4 `instant` fields (`Bundle.timestamp`, `Observation.issued`, `DiagnosticReport.issued`, `meta.lastUpdated`, `Bundle.entry.response.lastModified`, `Bundle.entry.request.ifModifiedSince`, and any `*Instant` such as `effectiveInstant`/`valueInstant`) and `signature` blocks are cleanly omitted in `YearOnly` mode (`SH-03-INSTANT` / `SH-03/16`), and any child object or array emptied by redaction (`meta`, `extension`, `address`, etc.) is pruned so outputs contain zero illegal `{}` or `[]` containers. Enforces the `reference_year - 90` cap (default `2027` -> `"1937"`, `age90PlusRedacted: true`, `SH-03-AGE90`) across `birthDate` AND **all** clinical dates (`onsetDateTime`, `onsetPeriod`, array dates, etc.) in both `YearOnly` and `DateShift` modes, and caps `*Age` (`onsetAge`, `abatementAge`, `valueAge`, `ageAge`, `deceasedAge`) and `*Range` (`onsetRange`, `ageRange`, `abatementRange`) values `&gt; 89` years to `89` (note: LOINC-coded `Observation.valueQuantity` ages such as `30525-0` are outside generic `*Age`/`*Range` structural capping until `v1.0`).
+- **Strict Narrative (`text.div`), Free-Text Scanner &amp; Attachments:** In strict mode (`SafeHarborStrictPolicy`, WASM mode `0`), replaces `text.div` with valid redacted XHTML (`<div xmlns="http://www.w3.org/1999/xhtml">[REDACTED]</div>`); in research mode (`strict_mode() == false`), scrubs `text.div` via `redact_free_text` while preserving `http://www.w3.org/1999/xhtml`. Scans all non-structural strings and string arrays (`note[].text`, `DiagnosticReport.conclusion`, `Observation.valueString`) for SSNs (`NNN-NN-NNNN`), emails, North American phone numbers (including compact `(402)555-0123`), HTTP(S) URLs, IPv4 addresses, ISO-8601 dates/dateTimes (including `YYYY-MM-DDThh:mmZ` without seconds), and US `M/D/YYYY` dates, and scrubs Attachment payloads (`attachment`, `presentedForm[]`, `*Attachment` such as `contentAttachment`/`sourceAttachment`/`valueAttachment`, `Media.content`, or shape-detected Attachments with `contentType`, `data`+sibling, or `url`+`title`). Deterministic free-text scanning does not detect arbitrary unstructured prose names/MRNs/addresses (see [SECURITY.md](SECURITY.md)).
+- **Redaction Audit Ledger:** Emits both the cleaned FHIR R4 JSON (which remains valid FHIR R4) and a field-by-field structured `auditLedger` via `AuditCap`.
+
+---
+
+## Benchmarks
+
+Measured on `Windows x64` using the identical `1,900 B` synthetic 4-resource FHIR R4 `Bundle` (`bench/fixtures/synthetic_bundle.json`). Full scripts and methodology live in [bench/README.md](bench/README.md).
+
+<p align="center">
+  <img src="docs/assets/benchmarks.svg" alt="blood-fhir peer benchmark chart comparing Node.js V8, Blood Native, Blood WASM, and Python 3.15" width="100%" />
+</p>
+
+| Runtime / Target | Validate Bundle (median) | Validate ops/s | De-Identify Safe Harbor (median) | De-Identify ops/s | Footprint / Sandbox |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **Blood Native (`-O3`, `blood bench`)** | 12.36 µs | 80,880 | 29.98 µs | 33,354 | `caps: []` · **4.9 MiB** RSS |
+| **Node.js `v24.24.0` (V8 JIT)** | **5.97 µs** | **167,426** | **12.56 µs** | **79,623** | Core benchmark peer (full host runtime) |
+| **Python `3.15.3` (stdlib)** | 19.23 µs | 51,990 | 43.58 µs | 22,947 | Core benchmark peer (full host runtime) |
+| **Blood WASM (`--opt z --lto full`)** | 20.77 µs | 48,139 | 55.35 µs | 18,067 | **`0` imports** · `110.6 KiB` br |
+
+Single-resource native (`blood bench`): `bench_validate_patient` **1.47 µs** (`679,117 ops/s`), `bench_deidentify_patient` **4.88 µs** (`204,771 ops/s`).
+
+---
+
+## Quick Start
+
+### Blood Library &amp; Tests (`53` unit + randomized `pkg/verify` property checks)
+
+```bash
+blood check --all-errors
+blood lint
+blood test --release
+blood bench --samples 20
+```
+
+```blood
+// Pure library usage (zero host capabilities, secret-free literal "[REDACTED]" default)
+let outcome_json = blood_fhir.validate_fhir_json(synthetic_bundle)
+
+let cleaned_json = provide { blood_fhir.SafeHarborStrictPolicy, blood_fhir.CollectingAuditCap } {
+    blood_fhir.deidentify_fhir_json(synthetic_bundle)
+}
+
+// Opt-in keyed pseudonymization using a caller-managed secret key + explicit reference year
+let keyed_json = provide { blood_fhir.KeyedSafeHarborPolicy(2027u64, caller_secret), blood_fhir.CollectingAuditCap } {
+    blood_fhir.deidentify_fhir_json(synthetic_bundle)
+}
+```
+
+### Native CLI Example (`examples/fhir_cli.blood`)
+
+```bash
+blood build fhir_cli.main --release --opt 3 --lto full -o fhir_cli
+./fhir_cli validate bench/fixtures/synthetic_bundle.json
+./fhir_cli deidentify --ref-year 2027 bench/fixtures/synthetic_bundle.json
+# Prefer BLOOD_FHIR_SALT_KEY env var over --salt-key so secrets never appear in process listings:
+BLOOD_FHIR_SALT_KEY="$CALLER_SECRET" ./fhir_cli deidentify --ref-year 2027 bench/fixtures/synthetic_bundle.json
+```
+
+### Zero-Import WebAssembly Build
+
+```bash
+blood build blood_fhir --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o docs/blood_fhir.wasm
+node bench/verify_wasm.mjs docs/blood_fhir.wasm
+```
+
+---
+
+## License
+
+MIT License &copy; 2026 Mehdi Fanai. See [LICENSE](LICENSE).

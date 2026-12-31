@@ -1,0 +1,54 @@
+{
+  "version": "0.9.0",
+  "toolchain": "blood 0.0.28",
+  "platform": "Windows x64",
+  "workload": "bench/fixtures/synthetic_bundle.json",
+  "workload_bytes": 1900,
+  "workload_description": "100% synthetic 4-resource HL7 FHIR R4 Bundle (Patient age 92 + low-pop ZIP 03601 + SSN/MRN/telecom + Observation LOINC 4548-4 + Condition SNOMED 44054006 + MedicationRequest RxNorm 860975)",
+  "wasm_artifact": {
+    "path": "docs/blood_fhir.wasm",
+    "host_imports": 0,
+    "exports": ["fhir_validate", "fhir_deidentify"],
+    "raw_bytes": 343111,
+    "gzip_bytes": 142998,
+    "brotli_bytes": 113213
+  },
+  "bundle_peers": [
+    {
+      "peer": "Blood Native (-O3)",
+      "validate_median_ns": 12364,
+      "validate_ops_sec": 80880,
+      "deidentify_median_ns": 29981,
+      "deidentify_ops_sec": 33354,
+      "peak_rss_mib": 4.9
+    },
+    {
+      "peer": "Node.js v24.24.0 (V8)",
+      "validate_median_ns": 5973,
+      "validate_ops_sec": 167426,
+      "deidentify_median_ns": 12559,
+      "deidentify_ops_sec": 79623
+    },
+    {
+      "peer": "Python 3.15.3 (stdlib)",
+      "validate_median_ns": 19234,
+      "validate_ops_sec": 51990,
+      "deidentify_median_ns": 43579,
+      "deidentify_ops_sec": 22947
+    },
+    {
+      "peer": "Blood WASM (--opt z)",
+      "validate_median_ns": 20773,
+      "validate_ops_sec": 48139,
+      "deidentify_median_ns": 55349,
+      "deidentify_ops_sec": 18067
+    }
+  ],
+  "single_patient_native": {
+    "validate_median_ns": 1472.5,
+    "validate_ops_sec": 679117,
+    "deidentify_median_ns": 4883.5,
+    "deidentify_ops_sec": 204771,
+    "peak_rss_mib": 4.9
+  }
+}

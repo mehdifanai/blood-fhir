@@ -1,0 +1,1116 @@
+namespace blood_fhir
+
+priv fn push_issue(
+    mut issues: Vec<ValidationIssue>,
+    severity: IssueSeverity,
+    code: str,
+    expression: str,
+    diagnostics: str,
+) {
+    issues.push(ValidationIssue {
+        severity,
+        code: code.clone(),
+        expression: expression.clone(),
+        diagnostics: diagnostics.clone(),
+    })
+}
+
+priv fn join_path(prefix: str, field: str) -> str {
+    if prefix.is_empty() {
+        field.clone()
+    } else {
+        "$prefix.$field"
+    }
+}
+
+priv fn is_valid_patient_gender(g: str) -> bool {
+    match g {
+        "male" | "female" | "other" | "unknown" => true
+        _ => false
+    }
+}
+
+priv fn is_valid_observation_status(s: str) -> bool {
+    match s {
+        "registered" | "preliminary" | "final" | "amended" | "corrected" | "cancelled" | "entered-in-error" | "unknown" => true
+        _ => false
+    }
+}
+
+priv fn is_valid_condition_clinical_status(s: str) -> bool {
+    match s {
+        "active" | "recurrence" | "relapse" | "inactive" | "remission" | "resolved" => true
+        _ => false
+    }
+}
+
+priv fn is_valid_condition_verification_status(s: str) -> bool {
+    match s {
+        "unconfirmed" | "provisional" | "differential" | "confirmed" | "refuted" | "entered-in-error" => true
+        _ => false
+    }
+}
+
+priv fn is_valid_medreq_status(s: str) -> bool {
+    match s {
+        "active" | "on-hold" | "cancelled" | "completed" | "entered-in-error" | "stopped" | "draft" | "unknown" => true
+        _ => false
+    }
+}
+
+priv fn is_valid_medreq_intent(s: str) -> bool {
+    match s {
+        "proposal" | "plan" | "order" | "original-order" | "reflex-order" | "filler-order" | "instance-order" | "option" => true
+        _ => false
+    }
+}
+
+priv fn is_valid_diagreport_status(s: str) -> bool {
+    match s {
+        "registered" | "partial" | "preliminary" | "final" | "amended" | "corrected" | "appended" | "cancelled" | "entered-in-error" | "unknown" => true
+        _ => false
+    }
+}
+
+priv fn is_valid_bundle_type(t: str) -> bool {
+    match t {
+        "document" | "message" | "transaction" | "transaction-response" | "batch" | "batch-response" | "history" | "searchset" | "collection" => true
+        _ => false
+    }
+}
+
+/// Bundle types that may legitimately contain unresolved external references (emit Warning rather than Error).
+priv fn bundle_unresolved_is_warning(bundle_type: str) -> bool {
+    match bundle_type {
+        "searchset" | "history" | "batch" | "transaction" | "transaction-response" | "batch-response" => true
+        _ => false
+    }
+}
+
+/// Bundle types that permit conditional references (`ResourceType?query`) per HL7 FHIR R4.
+priv fn bundle_allows_conditional_refs(bundle_type: str) -> bool {
+    bundle_type == "transaction" || bundle_type == "batch"
+}
+
+/// Returns `true` iff `s` matches FHIR R4 conditional reference shape `<ResourceType>?<query>`.
+priv fn is_conditional_fhir_reference(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len()
+    let qpos: u64 = 0u64
+    while qpos < n && b[qpos] != 63u8 {
+        let ch = b[qpos]
+        if !((ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8)) {
+            return false
+        }
+        qpos += 1u64
+    }
+    qpos > 0u64 && qpos + 1u64 < n && b[qpos] == 63u8
+}
+
+/// Checks LOINC code format: 1-7 digits, '-', 1 check digit (e.g. `4548-4`).
+priv fn is_valid_loinc_code(code: str) -> bool {
+    let b: [u8] = code
+    let n = b.len()
+    if n < 3u64 || n > 10u64 {
+        return false
+    }
+    let dash_pos: u64 = n - 2u64
+    if b[dash_pos] != 45u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < dash_pos {
+        if b[i] < 48u8 || b[i] > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    let chk = b[n - 1u64]
+    chk >= 48u8 && chk <= 57u8
+}
+
+/// Checks purely numeric code with length bounds (used for SNOMED CT and RxNorm).
+priv fn is_numeric_code(code: str, min_len: u64, max_len: u64) -> bool {
+    let b: [u8] = code
+    let n = b.len()
+    if n < min_len || n > max_len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] < 48u8 || b[i] > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Validates a clinical coding system URI and its accompanying code.
+priv fn validate_coding_system(
+    system: str,
+    code: str,
+    path: str,
+    mut issues: Vec<ValidationIssue>,
+) {
+    if system == "http://loinc.org" {
+        if !code.is_empty() && !is_valid_loinc_code(code) {
+            push_issue(
+                mut issues,
+                .Error,
+                "code-invalid",
+                "$path.code",
+                "Invalid LOINC code '$code' for system http://loinc.org (expected N+-N)",
+            )
+        }
+        return ()
+    }
+    if system == "http://snomed.info/sct" {
+        if !code.is_empty() && !is_numeric_code(code, 6u64, 18u64) {
+            push_issue(
+                mut issues,
+                .Error,
+                "code-invalid",
+                "$path.code",
+                "Invalid SNOMED CT SCTID '$code' for system http://snomed.info/sct (expected 6-18 digits)",
+            )
+        }
+        return ()
+    }
+    if system == "http://www.nlm.nih.gov/research/umls/rxnorm" {
+        if !code.is_empty() && !is_numeric_code(code, 1u64, 12u64) {
+            push_issue(
+                mut issues,
+                .Error,
+                "code-invalid",
+                "$path.code",
+                "Invalid RxNorm RxCUI '$code' for system http://www.nlm.nih.gov/research/umls/rxnorm",
+            )
+        }
+        return ()
+    }
+    if system == "http://unitsofmeasure.org" {
+        if code.is_empty() {
+            push_issue(
+                mut issues,
+                .Error,
+                "code-invalid",
+                "$path.code",
+                "UCUM unit code cannot be empty for system http://unitsofmeasure.org",
+            )
+        }
+        return ()
+    }
+    if system == "https://loinc.org" || system == "https://snomed.info/sct" || system == "https://unitsofmeasure.org" {
+        push_issue(
+            mut issues,
+            .Warning,
+            "code-invalid",
+            "$path.system",
+            "Non-canonical HTTPS coding system URI '$system'; HL7 FHIR R4 canonical URIs use http://",
+        )
+        return ()
+    }
+    if system.starts_with("http://terminology.hl7.org/") || system.starts_with("http://hl7.org/fhir/") {
+        return ()
+    }
+    if !system.is_empty() {
+        push_issue(
+            mut issues,
+            .Warning,
+            "code-invalid",
+            "$path.system",
+            "Unrecognized clinical coding system URI '$system'",
+        )
+    }
+}
+
+priv fn validate_date_cursor(
+    fc: std.json.Cursor,
+    field: str,
+    prefix: str,
+    is_datetime: bool,
+    mut issues: Vec<ValidationIssue>,
+) fails { std.json.Bad } {
+    if fc.kind()? != .Str {
+        push_issue(mut issues, .Error, "structure", join_path(prefix, field), "Expected ISO-8601 date string for '$field'")
+        return ()
+    }
+    let s = fc.as_str()?
+    let ok = if is_datetime { is_valid_iso8601_datetime(s) } else { is_valid_iso8601_date(s) }
+    if !ok {
+        let kind_label = if is_datetime { "ISO-8601 dateTime" } else { "ISO-8601 date" }
+        push_issue(
+            mut issues,
+            .Error,
+            "value",
+            join_path(prefix, field),
+            "Invalid $kind_label value '$s'",
+        )
+    }
+}
+
+priv fn validate_instant_cursor(
+    fc: std.json.Cursor,
+    field: str,
+    prefix: str,
+    mut issues: Vec<ValidationIssue>,
+) fails { std.json.Bad } {
+    if fc.kind()? != .Str {
+        push_issue(mut issues, .Error, "structure", join_path(prefix, field), "Expected ISO-8601 instant string for '$field'")
+        return ()
+    }
+    let s = fc.as_str()?
+    if !is_valid_iso8601_instant(s) {
+        push_issue(
+            mut issues,
+            .Error,
+            "value",
+            join_path(prefix, field),
+            "Invalid ISO-8601 instant value '$s' (expected YYYY-MM-DDThh:mm:ss(.fff)?(Z|[+-]hh:mm))",
+        )
+    }
+}
+
+priv fn validate_meta_cursor(
+    mc: std.json.Cursor,
+    prefix: str,
+    mut issues: Vec<ValidationIssue>,
+) fails { std.json.Bad } {
+    if mc.kind()? != .Object {
+        push_issue(mut issues, .Error, "structure", join_path(prefix, "meta"), "Resource.meta must be an object")
+        return ()
+    }
+    let iter = mc
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if f.key_eq("lastUpdated") {
+            validate_instant_cursor(f.value, "lastUpdated", join_path(prefix, "meta"), mut issues)?
+        }
+    }
+}
+
+/// Single-pass CodeableConcept validator (zero quadratic field rescans).
+priv fn validate_codeable_concept(
+    c: std.json.Cursor,
+    path: str,
+    mut issues: Vec<ValidationIssue>,
+) fails { std.json.Bad } {
+    if c.kind()? != .Object {
+        push_issue(mut issues, .Error, "structure", path, "Expected CodeableConcept object")
+        return ()
+    }
+    let has_coding: bool = false
+    let has_text: bool = false
+    let iter = c
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if f.key_eq("text") {
+            if f.value.kind()? == .Str {
+                if !f.value.as_str()?.is_empty() {
+                    has_text = true
+                }
+            }
+        } else if f.key_eq("coding") {
+            if f.value.kind()? != .Array {
+                push_issue(mut issues, .Error, "structure", "$path.coding", "Expected coding array")
+            } else {
+                let citer = f.value
+                let idx: u64 = 0u64
+                loop {
+                    let .Some(elem) = citer.next_elem()? else { break () }
+                    has_coding = true
+                    if elem.kind()? != .Object {
+                        push_issue(mut issues, .Error, "structure", "$path.coding[$idx]", "Expected Coding object")
+                    } else {
+                        let sys: str = ""
+                        let code: str = ""
+                        let disp: str = ""
+                        let eiter = elem
+                        loop {
+                            let .Some(ef) = eiter.next_field()? else { break () }
+                            if ef.key_eq("system") && ef.value.kind()? == .Str {
+                                sys = ef.value.as_str()?
+                            } else if ef.key_eq("code") && ef.value.kind()? == .Str {
+                                code = ef.value.as_str()?
+                            } else if ef.key_eq("display") && ef.value.kind()? == .Str {
+                                disp = ef.value.as_str()?
+                            }
+                        }
+                        if sys.is_empty() && code.is_empty() {
+                            if !disp.is_empty() {
+                                push_issue(
+                                    mut issues,
+                                    .Warning,
+                                    "required",
+                                    "$path.coding[$idx]",
+                                    "Display-only Coding entry without 'system' or 'code'",
+                                )
+                            } else {
+                                push_issue(
+                                    mut issues,
+                                    .Error,
+                                    "required",
+                                    "$path.coding[$idx]",
+                                    "Coding entry must provide 'system', 'code', or 'display'",
+                                )
+                            }
+                        } else {
+                            if code.is_empty() {
+                                push_issue(
+                                    mut issues,
+                                    .Warning,
+                                    "required",
+                                    "$path.coding[$idx].code",
+                                    "Coding entry specifies system '$sys' without a code",
+                                )
+                            }
+                            validate_coding_system(sys, code, "$path.coding[$idx]", mut issues)
+                        }
+                    }
+                    idx += 1u64
+                }
+            }
+        }
+    }
+    if !has_coding && !has_text {
+        push_issue(
+            mut issues,
+            .Error,
+            "required",
+            "$path.coding",
+            "CodeableConcept requires at least one coding entry or non-empty text",
+        )
+    }
+}
+
+/// Single-pass FHIR R4 `Reference` validator.
+/// Per HL7 FHIR R4, `Reference` may specify `reference`, `identifier`, and/or `display`
+/// (each 0..1); requires at least one of these to be present.
+priv fn validate_reference(
+    c: std.json.Cursor,
+    path: str,
+    check_bundle_refs: bool,
+    unresolved_is_warning: bool,
+    allow_conditional_refs: bool,
+    bundle_targets: Set<str>,
+    mut issues: Vec<ValidationIssue>,
+) fails { std.json.Bad } {
+    if c.kind()? != .Object {
+        push_issue(mut issues, .Error, "structure", path, "Expected Reference object")
+        return ()
+    }
+    let has_ref: bool = false
+    let has_ident: bool = false
+    let has_display: bool = false
+    let iter = c
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if f.key_eq("reference") {
+            has_ref = true
+            if f.value.kind()? != .Str {
+                push_issue(mut issues, .Error, "structure", "$path.reference", "Reference must be a string")
+                continue
+            }
+            let ref_str = f.value.as_str()?
+            if ref_str.is_empty() {
+                push_issue(mut issues, .Error, "value", "$path.reference", "Reference string cannot be empty")
+                continue
+            }
+            let is_cond = allow_conditional_refs && is_conditional_fhir_reference(ref_str)
+            let valid_shape = is_cond || ref_str.starts_with("urn:") || ref_str.starts_with("#") || ref_str.starts_with("http://") || ref_str.starts_with("https://") || ref_str.contains("/")
+            if !valid_shape {
+                push_issue(
+                    mut issues,
+                    .Error,
+                    "value",
+                    "$path.reference",
+                    "Malformed FHIR reference '$ref_str' (expected ResourceType/id or URI)",
+                )
+                continue
+            }
+            if check_bundle_refs && !is_cond && !ref_str.starts_with("#") && !ref_str.starts_with("http://") && !ref_str.starts_with("https://") {
+                if !bundle_targets.contains(ref_str) {
+                    let sev: IssueSeverity = if unresolved_is_warning { .Warning } else { .Error }
+                    push_issue(
+                        mut issues,
+                        sev,
+                        "not-found",
+                        "$path.reference",
+                        "Unresolved Bundle reference '$ref_str' does not match any Bundle.entry resource",
+                    )
+                }
+            }
+        } else if f.key_eq("identifier") {
+            if f.value.kind()? != .Object {
+                push_issue(mut issues, .Error, "structure", "$path.identifier", "Reference.identifier must be an object")
+            } else {
+                has_ident = true
+            }
+        } else if f.key_eq("display") {
+            if f.value.kind()? != .Str {
+                push_issue(mut issues, .Error, "structure", "$path.display", "Reference.display must be a string")
+            } else if !f.value.as_str()?.is_empty() {
+                has_display = true
+            }
+        }
+    }
+    if !has_ref && !has_ident && !has_display {
+        push_issue(
+            mut issues,
+            .Error,
+            "required",
+            path,
+            "Reference must specify at least one of 'reference', 'identifier', or 'display'",
+        )
+    }
+}
+
+priv fn validate_patient(
+    c: std.json.Cursor,
+    prefix: str,
+    mut issues: Vec<ValidationIssue>,
+) fails { std.json.Bad } {
+    let iter = c
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if f.key_eq("active") {
+            if f.value.kind()? != .Bool {
+                push_issue(mut issues, .Error, "structure", join_path(prefix, "active"), "Patient.active must be a boolean")
+            }
+        } else if f.key_eq("gender") {
+            if f.value.kind()? != .Str {
+                push_issue(mut issues, .Error, "structure", join_path(prefix, "gender"), "Patient.gender must be a string")
+            } else {
+                let g = f.value.as_str()?
+                if !is_valid_patient_gender(g) {
+                    push_issue(
+                        mut issues,
+                        .Error,
+                        "code-invalid",
+                        join_path(prefix, "gender"),
+                        "Invalid Patient.gender '$g' (expected male|female|other|unknown)",
+                    )
+                }
+            }
+        } else if f.key_eq("birthDate") {
+            validate_date_cursor(f.value, "birthDate", prefix, false, mut issues)?
+        } else if f.key_eq("deceasedDateTime") {
+            validate_date_cursor(f.value, "deceasedDateTime", prefix, true, mut issues)?
+        } else if f.key_eq("name") {
+            if f.value.kind()? != .Array {
+                push_issue(mut issues, .Error, "structure", join_path(prefix, "name"), "Patient.name must be an array")
+            }
+        } else if f.key_eq("telecom") {
+            if f.value.kind()? != .Array {
+                push_issue(mut issues, .Error, "structure", join_path(prefix, "telecom"), "Patient.telecom must be an array")
+            }
+        } else if f.key_eq("address") {
+            if f.value.kind()? != .Array {
+                push_issue(mut issues, .Error, "structure", join_path(prefix, "address"), "Patient.address must be an array")
+            }
+        } else if f.key_eq("identifier") {
+            if f.value.kind()? != .Array {
+                push_issue(mut issues, .Error, "structure", join_path(prefix, "identifier"), "Patient.identifier must be an array")
+            }
+        }
+    }
+}
+
+priv fn validate_observation(
+    c: std.json.Cursor,
+    prefix: str,
+    check_bundle_refs: bool,
+    unresolved_is_warning: bool,
+    allow_conditional_refs: bool,
+    bundle_targets: Set<str>,
+    mut issues: Vec<ValidationIssue>,
+) fails { std.json.Bad } {
+    // Per HL7 FHIR R4: status (1..1) and code (1..1) are required; subject (0..1) is optional.
+    let has_status: bool = false
+    let has_code: bool = false
+    let iter = c
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if f.key_eq("status") {
+            has_status = true
+            if f.value.kind()? != .Str {
+                push_issue(mut issues, .Error, "structure", join_path(prefix, "status"), "Observation.status must be a string")
+            } else {
+                let s = f.value.as_str()?
+                if !is_valid_observation_status(s) {
+                    push_issue(
+                        mut issues,
+                        .Error,
+                        "code-invalid",
+                        join_path(prefix, "status"),
+                        "Invalid Observation.status '$s' (expected registered|preliminary|final|amended|corrected|cancelled|entered-in-error|unknown)",
+                    )
+                }
+            }
+        } else if f.key_eq("code") {
+            has_code = true
+            validate_codeable_concept(f.value, join_path(prefix, "code"), mut issues)?
+        } else if f.key_eq("subject") {
+            validate_reference(f.value, join_path(prefix, "subject"), check_bundle_refs, unresolved_is_warning, allow_conditional_refs, bundle_targets, mut issues)?
+        } else if f.key_eq("effectiveDateTime") {
+            validate_date_cursor(f.value, "effectiveDateTime", prefix, true, mut issues)?
+        } else if f.key_eq("effectiveInstant") {
+            validate_instant_cursor(f.value, "effectiveInstant", prefix, mut issues)?
+        } else if f.key_eq("issued") {
+            validate_instant_cursor(f.value, "issued", prefix, mut issues)?
+        } else if f.key_eq("valueQuantity") {
+            if f.value.kind()? != .Object {
+                push_issue(mut issues, .Error, "structure", join_path(prefix, "valueQuantity"), "Observation.valueQuantity must be an object")
+            } else {
+                let sys: str = ""
+                let code: str = ""
+                let qiter = f.value
+                loop {
+                    let .Some(qf) = qiter.next_field()? else { break () }
+                    if qf.key_eq("system") && qf.value.kind()? == .Str {
+                        sys = qf.value.as_str()?
+                    } else if qf.key_eq("code") && qf.value.kind()? == .Str {
+                        code = qf.value.as_str()?
+                    }
+                }
+                if !sys.is_empty() {
+                    validate_coding_system(sys, code, join_path(prefix, "valueQuantity"), mut issues)
+                }
+            }
+        } else if f.key_eq("encounter") {
+            validate_reference(f.value, join_path(prefix, "encounter"), check_bundle_refs, unresolved_is_warning, allow_conditional_refs, bundle_targets, mut issues)?
+        }
+    }
+    if !has_status {
+        push_issue(mut issues, .Error, "required", join_path(prefix, "status"), "Observation.status is required")
+    }
+    if !has_code {
+        push_issue(mut issues, .Error, "required", join_path(prefix, "code"), "Observation.code is required")
+    }
+}
+
+priv fn validate_status_coding_valueset(
+    c: std.json.Cursor,
+    path: str,
+    is_clinical: bool,
+    mut issues: Vec<ValidationIssue>,
+) fails { std.json.Bad } {
+    if c.kind()? != .Object {
+        push_issue(mut issues, .Error, "structure", path, "Expected CodeableConcept object")
+        return ()
+    }
+    let iter = c
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if f.key_eq("coding") && f.value.kind()? == .Array {
+            let citer = f.value
+            let idx: u64 = 0u64
+            loop {
+                let .Some(elem) = citer.next_elem()? else { break () }
+                if elem.kind()? == .Object {
+                    let eiter = elem
+                    loop {
+                        let .Some(ef) = eiter.next_field()? else { break () }
+                        if ef.key_eq("code") && ef.value.kind()? == .Str {
+                            let code = ef.value.as_str()?
+                            if !code.is_empty() {
+                                let ok = if is_clinical {
+                                    is_valid_condition_clinical_status(code)
+                                } else {
+                                    is_valid_condition_verification_status(code)
+                                }
+                                if !ok {
+                                    let expected = if is_clinical {
+                                        "active|recurrence|relapse|inactive|remission|resolved"
+                                    } else {
+                                        "unconfirmed|provisional|differential|confirmed|refuted|entered-in-error"
+                                    }
+                                    push_issue(
+                                        mut issues,
+                                        .Error,
+                                        "code-invalid",
+                                        "$path.coding[$idx].code",
+                                        "Invalid status code '$code' (expected $expected)",
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                idx += 1u64
+            }
+        }
+    }
+}
+
+priv fn validate_condition(
+    c: std.json.Cursor,
+    prefix: str,
+    check_bundle_refs: bool,
+    unresolved_is_warning: bool,
+    allow_conditional_refs: bool,
+    bundle_targets: Set<str>,
+    mut issues: Vec<ValidationIssue>,
+) fails { std.json.Bad } {
+    // Per HL7 FHIR R4: Condition.subject (1..1) is required; Condition.code (0..1) is optional.
+    let has_subject: bool = false
+    let iter = c
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if f.key_eq("clinicalStatus") {
+            validate_status_coding_valueset(f.value, join_path(prefix, "clinicalStatus"), true, mut issues)?
+        } else if f.key_eq("verificationStatus") {
+            validate_status_coding_valueset(f.value, join_path(prefix, "verificationStatus"), false, mut issues)?
+        } else if f.key_eq("code") {
+            validate_codeable_concept(f.value, join_path(prefix, "code"), mut issues)?
+        } else if f.key_eq("subject") {
+            has_subject = true
+            validate_reference(f.value, join_path(prefix, "subject"), check_bundle_refs, unresolved_is_warning, allow_conditional_refs, bundle_targets, mut issues)?
+        } else if f.key_eq("onsetDateTime") {
+            validate_date_cursor(f.value, "onsetDateTime", prefix, true, mut issues)?
+        } else if f.key_eq("recordedDate") {
+            validate_date_cursor(f.value, "recordedDate", prefix, true, mut issues)?
+        } else if f.key_eq("abatementDateTime") {
+            validate_date_cursor(f.value, "abatementDateTime", prefix, true, mut issues)?
+        }
+    }
+    if !has_subject {
+        push_issue(mut issues, .Error, "required", join_path(prefix, "subject"), "Condition.subject is required")
+    }
+}
+
+priv fn validate_medication_request(
+    c: std.json.Cursor,
+    prefix: str,
+    check_bundle_refs: bool,
+    unresolved_is_warning: bool,
+    allow_conditional_refs: bool,
+    bundle_targets: Set<str>,
+    mut issues: Vec<ValidationIssue>,
+) fails { std.json.Bad } {
+    let has_status: bool = false
+    let has_intent: bool = false
+    let has_med: bool = false
+    let has_subject: bool = false
+    let iter = c
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if f.key_eq("status") {
+            has_status = true
+            if f.value.kind()? != .Str {
+                push_issue(mut issues, .Error, "structure", join_path(prefix, "status"), "MedicationRequest.status must be a string")
+            } else {
+                let s = f.value.as_str()?
+                if !is_valid_medreq_status(s) {
+                    push_issue(mut issues, .Error, "code-invalid", join_path(prefix, "status"), "Invalid MedicationRequest.status '$s'")
+                }
+            }
+        } else if f.key_eq("intent") {
+            has_intent = true
+            if f.value.kind()? != .Str {
+                push_issue(mut issues, .Error, "structure", join_path(prefix, "intent"), "MedicationRequest.intent must be a string")
+            } else {
+                let intent = f.value.as_str()?
+                if !is_valid_medreq_intent(intent) {
+                    push_issue(mut issues, .Error, "code-invalid", join_path(prefix, "intent"), "Invalid MedicationRequest.intent '$intent'")
+                }
+            }
+        } else if f.key_eq("medicationCodeableConcept") {
+            has_med = true
+            validate_codeable_concept(f.value, join_path(prefix, "medicationCodeableConcept"), mut issues)?
+        } else if f.key_eq("medicationReference") {
+            has_med = true
+            validate_reference(f.value, join_path(prefix, "medicationReference"), check_bundle_refs, unresolved_is_warning, allow_conditional_refs, bundle_targets, mut issues)?
+        } else if f.key_eq("subject") {
+            has_subject = true
+            validate_reference(f.value, join_path(prefix, "subject"), check_bundle_refs, unresolved_is_warning, allow_conditional_refs, bundle_targets, mut issues)?
+        } else if f.key_eq("authoredOn") {
+            validate_date_cursor(f.value, "authoredOn", prefix, true, mut issues)?
+        } else if f.key_eq("requester") {
+            validate_reference(f.value, join_path(prefix, "requester"), check_bundle_refs, unresolved_is_warning, allow_conditional_refs, bundle_targets, mut issues)?
+        }
+    }
+    if !has_status {
+        push_issue(mut issues, .Error, "required", join_path(prefix, "status"), "MedicationRequest.status is required")
+    }
+    if !has_intent {
+        push_issue(mut issues, .Error, "required", join_path(prefix, "intent"), "MedicationRequest.intent is required")
+    }
+    if !has_med {
+        push_issue(mut issues, .Error, "required", join_path(prefix, "medication[x]"), "MedicationRequest requires medicationCodeableConcept or medicationReference")
+    }
+    if !has_subject {
+        push_issue(mut issues, .Error, "required", join_path(prefix, "subject"), "MedicationRequest.subject is required")
+    }
+}
+
+priv fn validate_diagnostic_report(
+    c: std.json.Cursor,
+    prefix: str,
+    check_bundle_refs: bool,
+    unresolved_is_warning: bool,
+    allow_conditional_refs: bool,
+    bundle_targets: Set<str>,
+    mut issues: Vec<ValidationIssue>,
+) fails { std.json.Bad } {
+    // Per HL7 FHIR R4: status (1..1) and code (1..1) are required; subject (0..1) is optional.
+    let has_status: bool = false
+    let has_code: bool = false
+    let iter = c
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if f.key_eq("status") {
+            has_status = true
+            if f.value.kind()? != .Str {
+                push_issue(mut issues, .Error, "structure", join_path(prefix, "status"), "DiagnosticReport.status must be a string")
+            } else {
+                let s = f.value.as_str()?
+                if !is_valid_diagreport_status(s) {
+                    push_issue(mut issues, .Error, "code-invalid", join_path(prefix, "status"), "Invalid DiagnosticReport.status '$s'")
+                }
+            }
+        } else if f.key_eq("code") {
+            has_code = true
+            validate_codeable_concept(f.value, join_path(prefix, "code"), mut issues)?
+        } else if f.key_eq("subject") {
+            validate_reference(f.value, join_path(prefix, "subject"), check_bundle_refs, unresolved_is_warning, allow_conditional_refs, bundle_targets, mut issues)?
+        } else if f.key_eq("effectiveDateTime") {
+            validate_date_cursor(f.value, "effectiveDateTime", prefix, true, mut issues)?
+        } else if f.key_eq("effectiveInstant") {
+            validate_instant_cursor(f.value, "effectiveInstant", prefix, mut issues)?
+        } else if f.key_eq("issued") {
+            validate_instant_cursor(f.value, "issued", prefix, mut issues)?
+        } else if f.key_eq("result") {
+            let rp = join_path(prefix, "result")
+            if f.value.kind()? != .Array {
+                push_issue(mut issues, .Error, "structure", rp, "DiagnosticReport.result must be an array of References")
+            } else {
+                let riter = f.value
+                let idx: u64 = 0u64
+                loop {
+                    let .Some(elem) = riter.next_elem()? else { break () }
+                    validate_reference(elem, "$rp[$idx]", check_bundle_refs, unresolved_is_warning, allow_conditional_refs, bundle_targets, mut issues)?
+                    idx += 1u64
+                }
+            }
+        }
+    }
+    if !has_status {
+        push_issue(mut issues, .Error, "required", join_path(prefix, "status"), "DiagnosticReport.status is required")
+    }
+    if !has_code {
+        push_issue(mut issues, .Error, "required", join_path(prefix, "code"), "DiagnosticReport.code is required")
+    }
+}
+
+priv fn collect_bundle_targets(entry_c: std.json.Cursor, mut targets: Set<str>) fails { std.json.Bad } {
+    if entry_c.kind()? != .Array {
+        return ()
+    }
+    let iter = entry_c
+    loop {
+        let .Some(elem) = iter.next_elem()? else { break () }
+        if elem.kind()? != .Object {
+            continue
+        }
+        let eiter = elem
+        loop {
+            let .Some(ef) = eiter.next_field()? else { break () }
+            if ef.key_eq("fullUrl") && ef.value.kind()? == .Str {
+                let u = ef.value.as_str()?
+                if !u.is_empty() {
+                    let _ = targets.insert(move u)
+                }
+            } else if ef.key_eq("resource") && ef.value.kind()? == .Object {
+                let rt: str = ""
+                let rid: str = ""
+                let riter = ef.value
+                loop {
+                    let .Some(rf) = riter.next_field()? else { break () }
+                    if rf.key_eq("resourceType") && rf.value.kind()? == .Str {
+                        rt = rf.value.as_str()?
+                    } else if rf.key_eq("id") && rf.value.kind()? == .Str {
+                        rid = rf.value.as_str()?
+                    }
+                    if !rt.is_empty() && !rid.is_empty() {
+                        break ()
+                    }
+                }
+                if !rt.is_empty() && !rid.is_empty() {
+                    let key = "$rt/$rid"
+                    let _ = targets.insert(move key)
+                }
+            }
+        }
+    }
+}
+
+priv fn validate_bundle(
+    c: std.json.Cursor,
+    prefix: str,
+    depth: u64,
+    mut issues: Vec<ValidationIssue>,
+) fails { std.json.Bad } {
+    if depth > MAX_JSON_DEPTH {
+        push_issue(mut issues, .Error, "structure", prefix, "Maximum JSON nesting depth (64) exceeded")
+        return ()
+    }
+    let has_type: bool = false
+    let bundle_type: str = ""
+    let entry_opt: Option<std.json.Cursor> = .None
+    let iter = c
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if f.key_eq("type") {
+            has_type = true
+            if f.value.kind()? != .Str {
+                push_issue(mut issues, .Error, "structure", join_path(prefix, "type"), "Bundle.type must be a string")
+            } else {
+                let t = f.value.as_str()?
+                bundle_type = t.clone()
+                if !is_valid_bundle_type(t) {
+                    push_issue(
+                        mut issues,
+                        .Error,
+                        "code-invalid",
+                        join_path(prefix, "type"),
+                        "Invalid Bundle.type '$t' (expected document|message|transaction|batch|history|searchset|collection|...)",
+                    )
+                }
+            }
+        } else if f.key_eq("timestamp") {
+            validate_instant_cursor(f.value, "timestamp", prefix, mut issues)?
+        } else if f.key_eq("entry") {
+            entry_opt = .Some(f.value)
+        }
+    }
+    if !has_type {
+        push_issue(mut issues, .Error, "required", join_path(prefix, "type"), "Bundle.type is required")
+    }
+    let .Some(entry_c) = entry_opt else { return () }
+    let ep = join_path(prefix, "entry")
+    if entry_c.kind()? != .Array {
+        push_issue(mut issues, .Error, "structure", ep, "Bundle.entry must be an array")
+        return ()
+    }
+
+    let unresolved_warn = bundle_unresolved_is_warning(bundle_type)
+    let allow_cond = bundle_allows_conditional_refs(bundle_type)
+
+    // Pass 1: collect every resolvable target in Bundle.entry (fullUrl and ResourceType/id)
+    let targets = Set.new<str>()
+    collect_bundle_targets(entry_c, mut targets)?
+
+    // Pass 2: validate each entry resource with cross-resource reference integrity checks
+    let eiter = entry_c
+    let idx: u64 = 0u64
+    loop {
+        let .Some(elem) = eiter.next_elem()? else { break () }
+        if elem.kind()? != .Object {
+            push_issue(mut issues, .Error, "structure", "$ep[$idx]", "Bundle.entry element must be an object")
+        } else {
+            let fiter = elem
+            loop {
+                let .Some(ef) = fiter.next_field()? else { break () }
+                if ef.key_eq("resource") {
+                    let _ = validate_resource_cursor(ef.value, "$ep[$idx].resource", depth + 1u64, true, unresolved_warn, allow_cond, targets, mut issues)?
+                    break ()
+                }
+            }
+        }
+        idx += 1u64
+    }
+}
+
+priv fn validate_resource_cursor(
+    c: std.json.Cursor,
+    prefix: str,
+    depth: u64,
+    check_bundle_refs: bool,
+    unresolved_is_warning: bool,
+    allow_conditional_refs: bool,
+    bundle_targets: Set<str>,
+    mut issues: Vec<ValidationIssue>,
+) -> str fails { std.json.Bad } {
+    if depth > MAX_JSON_DEPTH {
+        push_issue(mut issues, .Error, "structure", prefix, "Maximum JSON nesting depth (64) exceeded")
+        return ""
+    }
+    if c.kind()? != .Object {
+        push_issue(mut issues, .Error, "structure", prefix, "FHIR resource must be a JSON object")
+        return ""
+    }
+    let rt_opt: Option<std.json.Cursor> = .None
+    let meta_opt: Option<std.json.Cursor> = .None
+    let scan = c
+    loop {
+        let .Some(f) = scan.next_field()? else { break () }
+        if f.key_eq("resourceType") {
+            rt_opt = .Some(f.value)
+        } else if f.key_eq("meta") {
+            meta_opt = .Some(f.value)
+        }
+    }
+    let .Some(rt_c) = rt_opt else {
+        push_issue(
+            mut issues,
+            .Error,
+            "required",
+            join_path(prefix, "resourceType"),
+            "Missing required FHIR R4 'resourceType' field",
+        )
+        return ""
+    }
+    if rt_c.kind()? != .Str {
+        push_issue(
+            mut issues,
+            .Error,
+            "structure",
+            join_path(prefix, "resourceType"),
+            "'resourceType' must be a string",
+        )
+        return ""
+    }
+    let rt = rt_c.as_str()?
+    let res_prefix = if prefix.is_empty() { rt.clone() } else { prefix.clone() }
+    if meta_opt is .Some(mc) {
+        validate_meta_cursor(mc, res_prefix, mut issues)?
+    }
+    match rt {
+        "Patient" => validate_patient(c, res_prefix, mut issues)?
+        "Observation" => validate_observation(c, res_prefix, check_bundle_refs, unresolved_is_warning, allow_conditional_refs, bundle_targets, mut issues)?
+        "Condition" => validate_condition(c, res_prefix, check_bundle_refs, unresolved_is_warning, allow_conditional_refs, bundle_targets, mut issues)?
+        "MedicationRequest" => validate_medication_request(c, res_prefix, check_bundle_refs, unresolved_is_warning, allow_conditional_refs, bundle_targets, mut issues)?
+        "DiagnosticReport" => validate_diagnostic_report(c, res_prefix, check_bundle_refs, unresolved_is_warning, allow_conditional_refs, bundle_targets, mut issues)?
+        "Bundle" => validate_bundle(c, res_prefix, depth + 1u64, mut issues)?
+        _ => {
+            push_issue(
+                mut issues,
+                .Warning,
+                "not-supported",
+                join_path(res_prefix, "resourceType"),
+                "Resource type '$rt' is outside core R4 validator set (Patient, Observation, Condition, MedicationRequest, DiagnosticReport, Bundle)",
+            )
+        }
+    }
+    rt
+}
+
+/// Validates a FHIR R4 JSON string and returns a structured `ValidationResult`.
+pub fn validate_fhir_resource(input: str) -> ValidationResult {
+    let b: [u8] = input
+    validate_fhir_resource_bytes(b)
+}
+
+/// Validates FHIR R4 UTF-8 JSON bytes and returns a structured `ValidationResult`.
+/// Enforces `MAX_JSON_DEPTH` (64), verifies complete RFC 8259 syntax, and rejects trailing tokens.
+pub fn validate_fhir_resource_bytes(bytes: [u8]) -> ValidationResult {
+    let issues: Vec<ValidationIssue> = []
+    if !check_json_nesting_depth(bytes, MAX_JSON_DEPTH) {
+        push_issue(
+            mut issues,
+            .Error,
+            "structure",
+            "$",
+            "Maximum JSON nesting depth (64) exceeded",
+        )
+        return ValidationResult {
+            valid: false,
+            resource_type: "",
+            error_count: 1u64,
+            warning_count: 0u64,
+            issues,
+        }
+    }
+    let empty_targets = Set.new<str>()
+    let rt = try {
+        let check_cur = std.json.Cursor.new(bytes)
+        check_cur.skip_value()?
+        if !check_cur.at_end() {
+            push_issue(
+                mut issues,
+                .Error,
+                "invalid",
+                "$",
+                "Trailing non-whitespace tokens after root JSON value (RFC 8259 syntax error)",
+            )
+            ""
+        } else {
+            let cur = std.json.Cursor.new(bytes)
+            validate_resource_cursor(cur, "", 0u64, false, false, false, empty_targets, mut issues)?
+        }
+    } catch {
+        std.json.Bad { .. } => {
+            push_issue(
+                mut issues,
+                .Error,
+                "invalid",
+                "$",
+                "Malformed JSON syntax (RFC 8259 parse error)",
+            )
+            ""
+        }
+    }
+    let errs: u64 = 0u64
+    let warns: u64 = 0u64
+    let i: u64 = 0u64
+    while i < issues.len() {
+        match issues[i].severity {
+            .Error => errs += 1u64
+            .Warning => warns += 1u64
+        }
+        i += 1u64
+    }
+    ValidationResult {
+        valid: errs == 0u64,
+        resource_type: rt,
+        error_count: errs,
+        warning_count: warns,
+        issues,
+    }
+}
+
+/// Serializes a `ValidationResult` into HL7 FHIR R4 `OperationOutcome` JSON bytes.
+pub fn encode_operation_outcome(res: ValidationResult, mut out: std.bytes.Bytes) {
+    out.push_str("{\"resourceType\":\"OperationOutcome\",\"valid\":")
+    if res.valid {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\"resourceTypeChecked\":")
+    std.json.push_str(mut out, res.resource_type)
+    out.push_str(",\"errorCount\":")
+    out.push_u64(res.error_count)
+    out.push_str(",\"warningCount\":")
+    out.push_u64(res.warning_count)
+    out.push_str(",\"issue\":[")
+    let i: u64 = 0u64
+    while i < res.issues.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let iss = res.issues[i]
+        out.push_str("{\"severity\":")
+        match iss.severity {
+            .Error => out.push_str("\"error\"")
+            .Warning => out.push_str("\"warning\"")
+        }
+        out.push_str(",\"code\":")
+        std.json.push_str(mut out, iss.code)
+        out.push_str(",\"expression\":[")
+        std.json.push_str(mut out, iss.expression)
+        out.push_str("],\"diagnostics\":")
+        std.json.push_str(mut out, iss.diagnostics)
+        out.push_byte(125u8)
+        i += 1u64
+    }
+    out.push_str("]}")
+}
+
+/// Zero-copy-input FHIR R4 validation writing `OperationOutcome` JSON directly into `out`.
+pub fn validate_fhir_bytes_into(bytes: [u8], mut out: std.bytes.Bytes) {
+    let res = validate_fhir_resource_bytes(bytes)
+    encode_operation_outcome(res, mut out)
+}

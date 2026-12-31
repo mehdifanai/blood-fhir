@@ -1,0 +1,303 @@
+namespace blood_fhir
+
+pub const VERSION: str = "0.9.0"
+pub const DEFAULT_REFERENCE_YEAR: u64 = 2027u64
+
+/// Date transformation mode for HIPAA Safe Harbor de-identification.
+@derive(Copy, Show, Eq)
+pub enum DateMode {
+    YearOnly,
+    DateShift { days: i64 },
+}
+
+/// Severity of a FHIR R4 validation issue (`OperationOutcome.issue.severity`).
+@derive(Copy, Show, Eq)
+pub enum IssueSeverity {
+    Error,
+    Warning,
+}
+
+/// Single FHIR R4 validation issue emitted in an `OperationOutcome`.
+@derive(Show, Eq)
+pub struct ValidationIssue {
+    pub severity: IssueSeverity,
+    pub code: str,
+    pub expression: str,
+    pub diagnostics: str,
+}
+
+/// Result of validating a FHIR R4 resource or Bundle.
+@derive(Show)
+pub struct ValidationResult {
+    pub valid: bool,
+    pub resource_type: str,
+    pub error_count: u64,
+    pub warning_count: u64,
+    pub issues: Vec<ValidationIssue>,
+}
+
+/// Structured audit record emitted for every field touched during Safe Harbor de-identification.
+@derive(Show, Eq)
+pub struct AuditEntry {
+    pub path: str,
+    pub rule: str,
+    pub category: str,
+    pub original_type: str,
+    pub action: str,
+}
+
+/// Compile-time algebraic effect defining HIPAA Safe Harbor de-identification policy.
+/// Strictly pure (zero host capabilities).
+///
+/// Security invariant: `pseudonym_salt()` MUST return `""` unless the caller supplies
+/// an institutional secret key. When `pseudonym_salt()` is empty, identifiers are
+/// redacted literally to `"[REDACTED]"` rather than hashed with a public salt.
+pub service DeidPolicyCap {
+    fn mode_name() -> str
+    fn date_mode() -> DateMode
+    fn reference_year() -> u64
+    fn strict_mode() -> bool
+    fn pseudonym_salt() -> str
+}
+
+/// Compile-time algebraic effect collecting structured HIPAA Safe Harbor redaction events
+/// without host I/O.
+pub service AuditCap {
+    fn record(entry: AuditEntry)
+    fn snapshot() -> Vec<AuditEntry>
+    fn count() -> u64
+    fn clear()
+}
+
+/// Strict HIPAA Safe Harbor (45 CFR 164.514(b)(2)) policy (secret-free default):
+/// year-only dates, ages > 89 capped to `reference_year - 90` (`"1937"` for `DEFAULT_REFERENCE_YEAR = 2027`),
+/// literal `"[REDACTED]"` for all direct identifiers (no public salt), and `< 20,000`-population
+/// 3-digit ZIP prefixes mapped to `"000"`.
+pub layer SafeHarborStrictPolicy: DeidPolicyCap {
+    fn mode_name() -> str { "safe_harbor_strict" }
+    fn date_mode() -> DateMode { .YearOnly }
+    fn reference_year() -> u64 { DEFAULT_REFERENCE_YEAR }
+    fn strict_mode() -> bool { true }
+    fn pseudonym_salt() -> str { "" }
+}
+
+/// Research year-only policy (secret-free default): retains year-only dates, caps ages > 89,
+/// maps `< 20k` ZIPs to `"000"`, and redacts identifiers literally unless a caller supplies a secret key.
+pub layer ResearchYearOnlyPolicy: DeidPolicyCap {
+    fn mode_name() -> str { "research_year_only" }
+    fn date_mode() -> DateMode { .YearOnly }
+    fn reference_year() -> u64 { DEFAULT_REFERENCE_YEAR }
+    fn strict_mode() -> bool { false }
+    fn pseudonym_salt() -> str { "" }
+}
+
+/// Strict Safe Harbor policy anchored to a caller-chosen reference year (e.g., `2025` -> cap `"1935"`, `2027` -> cap `"1937"`),
+/// using secret-free literal `"[REDACTED]"` for direct identifiers.
+pub layer SafeHarborRefYearPolicy(ref_year: u64): DeidPolicyCap {
+    fn mode_name() -> str { "safe_harbor_strict" }
+    fn date_mode() -> DateMode { .YearOnly }
+    fn reference_year() -> u64 { ref_year }
+    fn strict_mode() -> bool { true }
+    fn pseudonym_salt() -> str { "" }
+}
+
+/// Strict Safe Harbor policy with a caller-managed secret key for deterministic SHA-256
+/// pseudonymization (`PSEUDO-<16hex>`) of non-SSN identifiers. SSNs remain `"[REDACTED]"`.
+/// If `salt_key` is empty, fails closed to literal `"[REDACTED]"`.
+pub layer KeyedSafeHarborPolicy(ref_year: u64, salt_key: str): DeidPolicyCap {
+    fn mode_name() -> str { "safe_harbor_keyed" }
+    fn date_mode() -> DateMode { .YearOnly }
+    fn reference_year() -> u64 { ref_year }
+    fn strict_mode() -> bool { true }
+    fn pseudonym_salt() -> str { salt_key.clone() }
+}
+
+/// Research year-only policy with configurable reference year and optional caller-managed secret key.
+pub layer ResearchRefYearPolicy(ref_year: u64, salt_key: str): DeidPolicyCap {
+    fn mode_name() -> str { "research_year_only" }
+    fn date_mode() -> DateMode { .YearOnly }
+    fn reference_year() -> u64 { ref_year }
+    fn strict_mode() -> bool { false }
+    fn pseudonym_salt() -> str { salt_key.clone() }
+}
+
+/// Research date-shift policy (configurable reference year + fixed calendar day offset).
+/// Still enforces age > 89 capping, `< 20k` ZIP suppression to `"000"`, and secret-free literal redaction.
+pub layer DateShiftPolicy(ref_year: u64, shift_days: i64): DeidPolicyCap {
+    fn mode_name() -> str { "research_date_shift" }
+    fn date_mode() -> DateMode { .DateShift { days: shift_days } }
+    fn reference_year() -> u64 { ref_year }
+    fn strict_mode() -> bool { false }
+    fn pseudonym_salt() -> str { "" }
+}
+
+/// Zero-overhead no-op `AuditCap` layer for high-throughput batch pipelines that do not need a ledger.
+pub layer NoopAuditCap: AuditCap {
+    fn record(_entry: AuditEntry) { () }
+    fn snapshot() -> Vec<AuditEntry> { [] }
+    fn count() -> u64 { 0u64 }
+    fn clear() { () }
+}
+
+priv fn audit_push_entry(
+    state: view std.sync.Shared<std.sync.Mutex<Vec<AuditEntry>>>,
+    entry: AuditEntry,
+) {
+    let cloned = AuditEntry {
+        path: entry.path.clone(),
+        rule: entry.rule.clone(),
+        category: entry.category.clone(),
+        original_type: entry.original_type.clone(),
+        action: entry.action.clone(),
+    }
+    std.sync.Shared.with_mutex(state) { mut v =>
+        v.push(move cloned)
+    }
+}
+
+priv fn audit_snapshot_entries(
+    state: view std.sync.Shared<std.sync.Mutex<Vec<AuditEntry>>>,
+) -> Vec<AuditEntry> {
+    std.sync.Shared.with_mutex(state) { mut v =>
+        let out: Vec<AuditEntry> = Vec.with_capacity<AuditEntry>(v.len())
+        let i: u64 = 0u64
+        while i < v.len() {
+            let e = v[i]
+            out.push(AuditEntry {
+                path: e.path.clone(),
+                rule: e.rule.clone(),
+                category: e.category.clone(),
+                original_type: e.original_type.clone(),
+                action: e.action.clone(),
+            })
+            i += 1u64
+        }
+        out
+    }
+}
+
+priv fn audit_count_entries(
+    state: view std.sync.Shared<std.sync.Mutex<Vec<AuditEntry>>>,
+) -> u64 {
+    std.sync.Shared.with_mutex(state) { mut v => v.len() }
+}
+
+priv fn audit_clear_entries(
+    state: view std.sync.Shared<std.sync.Mutex<Vec<AuditEntry>>>,
+) {
+    std.sync.Shared.with_mutex(state) { mut v => v.clear() }
+}
+
+priv fn audit_release_state(move state: std.sync.Shared<std.sync.Mutex<Vec<AuditEntry>>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Pure in-memory `AuditCap` layer collecting structured redaction events without host I/O.
+pub layer CollectingAuditCap: AuditCap {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<AuditEntry>>> =
+        std.sync.Shared.new_mutex<Vec<AuditEntry>>([])
+    defer audit_release_state(move state)
+
+    fn record(entry: AuditEntry) {
+        audit_push_entry(state, entry)
+    }
+    fn snapshot() -> Vec<AuditEntry> {
+        audit_snapshot_entries(state)
+    }
+    fn count() -> u64 {
+        audit_count_entries(state)
+    }
+    fn clear() {
+        audit_clear_entries(state)
+    }
+}
+
+/// Validates a FHIR R4 JSON resource/Bundle string and returns an `OperationOutcome`-style JSON string.
+pub fn validate_fhir_json(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let b: [u8] = input
+    validate_fhir_bytes_into(b, mut out)
+    out.to_str() catch { std.Malformed { .. } => "{\"resourceType\":\"OperationOutcome\",\"valid\":false,\"errorCount\":1,\"warningCount\":0,\"issue\":[]}" }
+}
+
+/// De-identifies a FHIR R4 JSON resource/Bundle string under the provided `DeidPolicyCap` and `AuditCap`,
+/// returning JSON containing both the cleaned `resource` and the structured `auditLedger`.
+pub fn deidentify_fhir_json(input: str) -> str needs { DeidPolicyCap, AuditCap } {
+    let out = std.bytes.Bytes.with_capacity(input.len() + 512u64)
+    let b: [u8] = input
+    deidentify_fhir_bytes_into(b, mut out)
+    out.to_str() catch { std.Malformed { .. } => "{\"error\":\"utf8_encode_failed\"}" }
+}
+
+/// Convenience helper: de-identifies a FHIR R4 JSON string using `SafeHarborStrictPolicy` + `CollectingAuditCap`.
+pub fn deidentify_safe_harbor(input: str) -> str {
+    provide { SafeHarborStrictPolicy, CollectingAuditCap } {
+        deidentify_fhir_json(input)
+    }
+}
+
+// ============================================================================
+// Built-in `blood bench` Statistical Benchmarks (Synthetic Fixtures Only)
+// ============================================================================
+
+priv const BENCH_PATIENT_JSON: str = """
+{"resourceType":"Patient","id":"pat-synth-01","active":true,"identifier":[{"system":"http://hl7.org/fhir/sid/us-ssn","value":"900-12-3456"},{"system":"http://example.org/mrn","value":"MRN-884210"}],"name":[{"use":"official","family":"Synthetic","given":["Jane","M."]}],"telecom":[{"system":"phone","value":"555-0100"},{"system":"email","value":"jane.synthetic@example.org"}],"gender":"female","birthDate":"1934-05-14","address":[{"line":["742 Evergreen Synthetic Ln"],"city":"Faketown","state":"NH","postalCode":"03601"}],"text":{"status":"generated","div":"<div>Patient Jane Synthetic phone 555-0199 email jane.synthetic@example.org SSN 900-12-3456 portal https://portal.example.org/u/1 ip 192.0.2.44</div>"}}
+"""
+
+priv const BENCH_BUNDLE_JSON: str = """
+{"resourceType":"Bundle","type":"collection","timestamp":"2026-06-15T14:30:00Z","entry":[{"fullUrl":"urn:uuid:pat-synth-01","resource":{"resourceType":"Patient","id":"pat-synth-01","active":true,"identifier":[{"system":"http://hl7.org/fhir/sid/us-ssn","value":"900-12-3456"},{"system":"http://example.org/mrn","value":"MRN-884210"}],"name":[{"use":"official","family":"Synthetic","given":["Jane"]}],"telecom":[{"system":"phone","value":"555-0100"},{"system":"email","value":"jane.synthetic@example.org"}],"gender":"female","birthDate":"1934-05-14","address":[{"line":["100 Test Way"],"city":"Sampleville","state":"NH","postalCode":"03601"}]}},{"fullUrl":"urn:uuid:obs-hba1c-01","resource":{"resourceType":"Observation","id":"obs-hba1c-01","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"4548-4","display":"Hemoglobin A1c"}]},"subject":{"reference":"Patient/pat-synth-01"},"effectiveDateTime":"2026-06-10T09:15:00Z","valueQuantity":{"value":6.4,"unit":"%","system":"http://unitsofmeasure.org","code":"%"}}},{"fullUrl":"urn:uuid:cond-01","resource":{"resourceType":"Condition","id":"cond-01","clinicalStatus":{"coding":[{"system":"http://terminology.hl7.org/CodeSystem/condition-clinical","code":"active"}]},"verificationStatus":{"coding":[{"system":"http://terminology.hl7.org/CodeSystem/condition-verification","code":"confirmed"}]},"code":{"coding":[{"system":"http://snomed.info/sct","code":"44054006","display":"Type 2 diabetes mellitus"}]},"subject":{"reference":"Patient/pat-synth-01"},"onsetDateTime":"2020-03-15"}},{"fullUrl":"urn:uuid:med-01","resource":{"resourceType":"MedicationRequest","id":"med-01","status":"active","intent":"order","medicationCodeableConcept":{"coding":[{"system":"http://www.nlm.nih.gov/research/umls/rxnorm","code":"860975","display":"Metformin 500 MG"}]},"subject":{"reference":"Patient/pat-synth-01"},"authoredOn":"2026-06-10T09:20:00Z"}}]}
+"""
+
+pub fn bench_validate_patient(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let raw: [u8] = BENCH_PATIENT_JSON
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    while b.step() {
+        out.clear()
+        validate_fhir_bytes_into(raw, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_validate_bundle(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let raw: [u8] = BENCH_BUNDLE_JSON
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    while b.step() {
+        out.clear()
+        validate_fhir_bytes_into(raw, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_deidentify_patient(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let raw: [u8] = BENCH_PATIENT_JSON
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    provide { SafeHarborStrictPolicy, CollectingAuditCap } {
+        while b.step() {
+            out.clear()
+            AuditCap.clear()
+            deidentify_fhir_bytes_into(raw, mut out)
+            acc = acc.wrapping_add(out.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_deidentify_bundle(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let raw: [u8] = BENCH_BUNDLE_JSON
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    provide { SafeHarborStrictPolicy, CollectingAuditCap } {
+        while b.step() {
+            out.clear()
+            AuditCap.clear()
+            deidentify_fhir_bytes_into(raw, mut out)
+            acc = acc.wrapping_add(out.len())
+        }
+    }
+    acc
+}

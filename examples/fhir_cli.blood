@@ -1,0 +1,120 @@
+namespace fhir_cli
+
+/// Pure-Blood CLI wrapper around the zero-capability `blood_fhir` core library.
+///
+/// Usage:
+///   fhir_cli validate [FILE|-]
+///   fhir_cli deidentify [--research] [--ref-year YYYY] [--salt-key SECRET] [FILE|-]
+///
+/// Environment:
+///   BLOOD_FHIR_SALT_KEY  Optional caller-managed secret key for deterministic SHA-256
+///                        pseudonymization (avoids exposing secrets in process listings;
+///                        overridden by `--salt-key` if both are set).
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-fhir CLI v0.9.0 (zero-capability core)")
+    std.sys.Stdio.eprintln("Usage:")
+    std.sys.Stdio.eprintln("  fhir_cli validate [FILE|-]")
+    std.sys.Stdio.eprintln("  fhir_cli deidentify [--research] [--ref-year YYYY] [--salt-key SECRET] [FILE|-]")
+    std.sys.Stdio.eprintln("  (or set BLOOD_FHIR_SALT_KEY env var instead of --salt-key)")
+}
+
+priv fn read_input(path_opt: Option<str>) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if path_opt is .Some(p) {
+        if p != "-" {
+            return std.sys.Fs.read_text(p)?
+        }
+    }
+    std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            print_usage()
+            return 2u8
+        }
+        let cmd = args[0u64]
+        let research_mode: bool = false
+        let ref_year: u64 = blood_fhir.DEFAULT_REFERENCE_YEAR
+        let salt_key: str = std.sys.Env.var("BLOOD_FHIR_SALT_KEY") ?? ""
+        let file_arg: Option<str> = .None
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--research" {
+                research_mode = true
+            } else if a == "--ref-year" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("blood-fhir: --ref-year requires a 4-digit year")
+                    return 2u8
+                }
+                i += 1u64
+                let parsed = std.num.parse_u64(args[i]) catch {
+                    std.Malformed { .. } => 0u64
+                    std.Overflow { .. } => 0u64
+                }
+                if parsed < 1900u64 || parsed > 9999u64 {
+                    std.sys.Stdio.eprintln("blood-fhir: --ref-year must be in 1900..9999")
+                    return 2u8
+                }
+                ref_year = parsed
+            } else if a == "--salt-key" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("blood-fhir: --salt-key requires a secret value")
+                    return 2u8
+                }
+                i += 1u64
+                salt_key = args[i].clone()
+            } else {
+                file_arg = .Some(a.clone())
+            }
+            i += 1u64
+        }
+        let raw = try {
+            read_input(file_arg)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("blood-fhir: failed to read input")
+                return 1u8
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("blood-fhir: input is not valid UTF-8")
+                return 1u8
+            }
+        }
+
+        let out_str = match cmd {
+            "validate" => blood_fhir.validate_fhir_json(raw)
+            "deidentify" => {
+                if research_mode {
+                    provide { blood_fhir.ResearchRefYearPolicy(ref_year, salt_key), blood_fhir.CollectingAuditCap } {
+                        blood_fhir.deidentify_fhir_json(raw)
+                    }
+                } else if !salt_key.is_empty() {
+                    provide { blood_fhir.KeyedSafeHarborPolicy(ref_year, salt_key), blood_fhir.CollectingAuditCap } {
+                        blood_fhir.deidentify_fhir_json(raw)
+                    }
+                } else {
+                    provide { blood_fhir.SafeHarborRefYearPolicy(ref_year), blood_fhir.CollectingAuditCap } {
+                        blood_fhir.deidentify_fhir_json(raw)
+                    }
+                }
+            }
+            _ => {
+                print_usage()
+                return 2u8
+            }
+        }
+        let out_bytes = std.bytes.Bytes.with_capacity(out_str.len() + 1u64)
+        out_bytes.push_str(out_str)
+        out_bytes.push_byte(10u8)
+        let _ = std.sys.Stdio.write_out(out_bytes.view_of()) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        if cmd == "deidentify" && out_str.starts_with("{\"error\":") {
+            return 1u8
+        }
+        0u8
+    }
+}

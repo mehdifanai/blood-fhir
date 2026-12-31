@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  blood-check-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
+      - name: Install Blood v0.0.28
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' -fsSL https://blood-lang.org/install.sh -o "$RUNNER_TEMP/blood-install.sh"
+          sh "$RUNNER_TEMP/blood-install.sh" --version 0.0.28
+          if [ -x "$HOME/.blood/bin/blood" ]; then
+            echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          elif [ -x "$HOME/.local/bin/blood" ]; then
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          else
+            echo "blood binary not found after install.sh" >&2
+            exit 1
+          fi
+      - name: Check, lint, and test (including pkg/verify property checks)
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version
+          blood check --all-errors
+          blood lint
+          blood test --release
+      - name: Build and smoke-test native fhir_cli
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood build fhir_cli.main --release --opt 3 --lto full -o bench/fhir_cli_blood
+          test -x bench/fhir_cli_blood
+          node bench/smoke_cli.mjs bench/fhir_cli_blood bench/fixtures/synthetic_bundle.json
+      - name: Rebuild zero-import WASM from source (Linux LLVM wasm32)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood build blood_fhir --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o "$RUNNER_TEMP/blood_fhir.wasm"
+          node bench/verify_wasm.mjs "$RUNNER_TEMP/blood_fhir.wasm"
+      - name: Verify committed zero-import WASM module
+        shell: bash
+        run: |
+          set -euo pipefail
+          node bench/verify_wasm.mjs docs/blood_fhir.wasm
+          node bench/bench_wasm.mjs docs/blood_fhir.wasm bench/fixtures/synthetic_bundle.json 2000
+      - name: Run peer sanity benchmarks (Node.js + Python)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node bench/peer_node.mjs bench/fixtures/synthetic_bundle.json 2000
+          python3 bench/peer_py.py bench/fixtures/synthetic_bundle.json 1000

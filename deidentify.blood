@@ -1,0 +1,1915 @@
+namespace blood_fhir
+
+pub const MAX_JSON_DEPTH: u64 = 64u64
+
+/// Iterative O(n) pre-check enforcing `max_depth` on JSON `{`/`[` nesting while respecting
+/// RFC 8259 string literals and backslash escapes. Prevents stack overflow on maliciously
+/// deeply nested inputs in both native and WebAssembly builds.
+pub fn check_json_nesting_depth(bytes: [u8], max_depth: u64) -> bool {
+    let depth: u64 = 0u64
+    let in_str: bool = false
+    let escaped: bool = false
+    let i: u64 = 0u64
+    let n = bytes.len()
+    while i < n {
+        let ch = bytes[i]
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if ch == 92u8 {
+                escaped = true
+            } else if ch == 34u8 {
+                in_str = false
+            }
+        } else {
+            if ch == 34u8 {
+                in_str = true
+            } else if ch == 123u8 || ch == 91u8 {
+                depth += 1u64
+                if depth > max_depth {
+                    return false
+                }
+            } else if ch == 125u8 || ch == 93u8 {
+                if depth > 0u64 {
+                    depth -= 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Official HHS HIPAA Safe Harbor (45 CFR 164.514(b)(2)(i)(B)) list of 17 three-digit
+/// ZIP code prefixes with combined Census population <= 20,000, which MUST be mapped to `"000"`.
+pub fn is_low_pop_zip_prefix(zip3: str) -> bool {
+    match zip3 {
+        "036" | "059" | "063" | "102" | "203" | "556" | "692" | "790" | "821" | "823" | "830" | "831" | "878" | "879" | "884" | "890" | "893" => true
+        _ => false
+    }
+}
+
+/// Truncates a postal code to its 3-digit Safe Harbor prefix, mapping the 17 low-population
+/// prefixes (or non-3-digit inputs) to `"000"`. Returns `(cleaned_zip, was_low_pop)`.
+pub fn safe_harbor_zip3(postal_code: str) -> (str, bool) {
+    let b: [u8] = postal_code
+    let digits = std.bytes.Bytes.with_capacity(3u64)
+    let i: u64 = 0u64
+    while i < b.len() && digits.len() < 3u64 {
+        let ch = b[i]
+        if ch >= 48u8 && ch <= 57u8 {
+            digits.push_byte(ch)
+        }
+        i += 1u64
+    }
+    if digits.len() < 3u64 {
+        return ("000", true)
+    }
+    let prefix = digits.to_str() catch { std.Malformed { .. } => "000" }
+    if is_low_pop_zip_prefix(prefix) {
+        ("000", true)
+    } else {
+        (prefix, false)
+    }
+}
+
+priv fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(hex_nibble(b >> 4u8))
+    out.push_byte(hex_nibble(b & 15u8))
+}
+
+/// Formats 16 bytes as a valid RFC 4122 v4 UUID (`xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx`)
+/// prefixed with `"urn:uuid:"`.
+priv fn format_urn_uuid_v4(digest: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(45u64)
+    out.push_str("urn:uuid:")
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte(45u8)
+        }
+        let raw_b = digest[i]
+        let b = if i == 6u64 {
+            (raw_b & 15u8) | 64u8 // version 4 (0100xxxx)
+        } else if i == 8u64 {
+            (raw_b & 63u8) | 128u8 // RFC 4122 variant (10xxxxxx)
+        } else {
+            raw_b
+        }
+        push_hex_byte(mut out, b)
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => "urn:uuid:00000000-0000-4000-8000-000000000000" }
+}
+
+/// Per-document de-identification context (zero global state).
+priv struct DeidContext {
+    pub age_90_plus: bool,
+    pub depth_exceeded: bool,
+    pub url_map: Map<str, str>,
+    pub bundle_full_urls: Set<str>,
+    pub url_seq: u64,
+}
+
+/// Pre-scans `Bundle.entry[].fullUrl` strings into `ctx.bundle_full_urls` so internal
+/// absolute HTTP(S) `Reference.reference` links map to matching `urn:uuid:...` while
+/// external absolute URLs not in the Bundle are safely dropped.
+priv fn collect_deid_bundle_full_urls(entry_c: std.json.Cursor, mut urls: Set<str>) fails { std.json.Bad } {
+    if entry_c.kind()? != .Array {
+        return ()
+    }
+    let iter = entry_c
+    loop {
+        let .Some(elem) = iter.next_elem()? else { break () }
+        if elem.kind()? != .Object {
+            continue
+        }
+        let eiter = elem
+        loop {
+            let .Some(ef) = eiter.next_field()? else { break () }
+            if ef.key_eq("fullUrl") && ef.value.kind()? == .Str {
+                let u = ef.value.as_str()?
+                if !u.is_empty() {
+                    let _ = urls.insert(move u)
+                }
+            }
+        }
+    }
+}
+
+/// Maps each distinct absolute HTTP(S) URL within a document to a unique, consistent
+/// RFC 4122 v4 `urn:uuid:...` so matching `fullUrl` and `Reference.reference` entries stay linked
+/// and pass `fhir_validate`. In secret-free mode, the UUID is derived solely from the per-document
+/// sequence counter (zero information leaked from the original URL).
+priv fn map_absolute_url(mut ctx: DeidContext, raw_url: str) -> str needs { DeidPolicyCap } {
+    if ctx.url_map.lookup(raw_url) is .Some(existing) {
+        return existing
+    }
+    ctx.url_seq += 1u64
+    let salt = DeidPolicyCap.pseudonym_salt()
+    let seed = std.bytes.Bytes.with_capacity(64u64)
+    if salt.is_empty() {
+        seed.push_str("blood-fhir-doc-url-seq:")
+        seed.push_u64(ctx.url_seq)
+    } else {
+        seed.push_str(salt)
+        seed.push_str(":url:")
+        seed.push_str(raw_url)
+    }
+    let digest = std.crypto.sha256(seed.view_of())
+    let urn = format_urn_uuid_v4(digest)
+    ctx.url_map.insert(raw_url.clone(), urn.clone())
+    urn
+}
+
+/// Computes a deterministic keyed SHA-256 pseudonym `"PSEUDO-<16 lowercase hex>"`.
+/// Callers must pass a caller-managed secret key; empty keys return `"[REDACTED]"`.
+pub fn pseudonymize_value(salt: str, value: str) -> str {
+    if salt.is_empty() {
+        return "[REDACTED]"
+    }
+    let buf = std.bytes.Bytes.with_capacity(salt.len() + 1u64 + value.len())
+    buf.push_str(salt)
+    buf.push_byte(58u8)
+    buf.push_str(value)
+    let digest = std.crypto.sha256(buf.view_of())
+    let out = std.bytes.Bytes.with_capacity(23u64)
+    out.push_str("PSEUDO-")
+    let i: u64 = 0u64
+    while i < 8u64 {
+        push_hex_byte(mut out, digest[i])
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => "[REDACTED]" }
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_email_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 95u8 || b == 37u8 || b == 43u8 || b == 45u8
+}
+
+priv fn is_url_char(b: u8) -> bool {
+    b > 32u8 && b < 127u8 && b != 60u8 && b != 62u8 && b != 34u8 && b != 39u8 && b != 41u8 && b != 93u8 && b != 125u8
+}
+
+priv fn is_word_boundary_left(b: [u8], pos: u64) -> bool {
+    if pos == 0u64 {
+        return true
+    }
+    let prev = b[pos - 1u64]
+    !is_digit(prev) && !(prev >= 65u8 && prev <= 90u8) && !(prev >= 97u8 && prev <= 122u8)
+}
+
+priv fn is_word_boundary_right(b: [u8], pos: u64) -> bool {
+    if pos >= b.len() {
+        return true
+    }
+    let next = b[pos]
+    !is_digit(next) && !(next >= 65u8 && next <= 90u8) && !(next >= 97u8 && next <= 122u8)
+}
+
+priv fn bytes_eq_str(slice: [u8], want: str) -> bool {
+    let wb: [u8] = want
+    if slice.len() != wb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < wb.len() {
+        if slice[i] != wb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Checks for `NNN-NN-NNNN` SSN pattern starting at `pos`.
+priv fn match_ssn_at(b: [u8], pos: u64) -> u64 {
+    if pos + 11u64 > b.len() {
+        return 0u64
+    }
+    if !is_word_boundary_left(b, pos) || !is_word_boundary_right(b, pos + 11u64) {
+        return 0u64
+    }
+    if is_digit(b[pos]) && is_digit(b[pos + 1u64]) && is_digit(b[pos + 2u64]) && b[pos + 3u64] == 45u8 && is_digit(b[pos + 4u64]) && is_digit(b[pos + 5u64]) && b[pos + 6u64] == 45u8 && is_digit(b[pos + 7u64]) && is_digit(b[pos + 8u64]) && is_digit(b[pos + 9u64]) && is_digit(b[pos + 10u64]) {
+        11u64
+    } else {
+        0u64
+    }
+}
+
+/// Checks for `http://...` or `https://...` URL starting at `pos`.
+priv fn match_url_at(b: [u8], pos: u64) -> u64 {
+    let n = b.len()
+    let prefix_len: u64 = 0u64
+    if pos + 8u64 <= n && b[pos] == 104u8 && b[pos + 1u64] == 116u8 && b[pos + 2u64] == 116u8 && b[pos + 3u64] == 112u8 && b[pos + 4u64] == 115u8 && b[pos + 5u64] == 58u8 && b[pos + 6u64] == 47u8 && b[pos + 7u64] == 47u8 {
+        prefix_len = 8u64
+    } else if pos + 7u64 <= n && b[pos] == 104u8 && b[pos + 1u64] == 116u8 && b[pos + 2u64] == 116u8 && b[pos + 3u64] == 112u8 && b[pos + 4u64] == 58u8 && b[pos + 5u64] == 47u8 && b[pos + 6u64] == 47u8 {
+        prefix_len = 7u64
+    } else {
+        return 0u64
+    }
+    let end = pos + prefix_len
+    while end < n && is_url_char(b[end]) {
+        end += 1u64
+    }
+    while end > pos + prefix_len && (b[end - 1u64] == 46u8 || b[end - 1u64] == 44u8 || b[end - 1u64] == 59u8) {
+        end -= 1u64
+    }
+    if end > pos + prefix_len { end - pos } else { 0u64 }
+}
+
+/// Checks for `<local>@<domain>.<tld>` email starting at `pos`.
+priv fn match_email_at(b: [u8], pos: u64) -> u64 {
+    let n = b.len()
+    if !is_email_char(b[pos]) {
+        return 0u64
+    }
+    if pos > 0u64 && is_email_char(b[pos - 1u64]) {
+        return 0u64
+    }
+    let i = pos
+    while i < n && is_email_char(b[i]) {
+        i += 1u64
+    }
+    if i == pos || i >= n || b[i] != 64u8 {
+        return 0u64
+    }
+    let dom_start = i + 1u64
+    let j = dom_start
+    while j < n && is_email_char(b[j]) {
+        j += 1u64
+    }
+    while j > dom_start && b[j - 1u64] == 46u8 {
+        j -= 1u64
+    }
+    let has_dot: bool = false
+    let last_dot: u64 = 0u64
+    let k = dom_start
+    while k < j {
+        if b[k] == 46u8 {
+            has_dot = true
+            last_dot = k
+        }
+        k += 1u64
+    }
+    if !has_dot || last_dot <= dom_start || last_dot + 2u64 >= j {
+        return 0u64
+    }
+    j - pos
+}
+
+/// Checks for IPv4 `A.B.C.D` (each octet `0..=255`) starting at `pos`.
+priv fn match_ipv4_at(b: [u8], pos: u64) -> u64 {
+    let n = b.len()
+    if !is_digit(b[pos]) || !is_word_boundary_left(b, pos) {
+        return 0u64
+    }
+    let cur = pos
+    let octets: u64 = 0u64
+    while octets < 4u64 {
+        if cur >= n || !is_digit(b[cur]) {
+            return 0u64
+        }
+        let val: u64 = 0u64
+        let digits: u64 = 0u64
+        while cur < n && is_digit(b[cur]) && digits < 3u64 {
+            val = val * 10u64 + (b[cur] - 48u8).to_u64()
+            cur += 1u64
+            digits += 1u64
+        }
+        if cur < n && is_digit(b[cur]) {
+            return 0u64
+        }
+        if val > 255u64 {
+            return 0u64
+        }
+        octets += 1u64
+        if octets < 4u64 {
+            if cur >= n || b[cur] != 46u8 {
+                return 0u64
+            }
+            cur += 1u64
+        }
+    }
+    if !is_word_boundary_right(b, cur) {
+        return 0u64
+    }
+    cur - pos
+}
+
+/// Checks for North American phone formats:
+/// `(NNN) NNN-NNNN`, `(NNN)NNN-NNNN`, `NNN-NNN-NNNN`, `+1-NNN-NNN-NNNN`, `NNN.NNN.NNNN`,
+/// or 7-digit local `NNN-NNNN`.
+priv fn match_phone_at(b: [u8], pos: u64) -> u64 {
+    let n = b.len()
+    if !is_word_boundary_left(b, pos) {
+        return 0u64
+    }
+    let cur = pos
+    if cur + 2u64 < n && b[cur] == 43u8 && b[cur + 1u64] == 49u8 {
+        cur += 2u64
+        if cur < n && (b[cur] == 45u8 || b[cur] == 32u8 || b[cur] == 46u8) {
+            cur += 1u64
+        }
+    }
+    // Pattern A: (NNN) NNN-NNNN or (NNN)NNN-NNNN (minimum 13 chars)
+    if cur + 13u64 <= n && b[cur] == 40u8 && is_digit(b[cur + 1u64]) && is_digit(b[cur + 2u64]) && is_digit(b[cur + 3u64]) && b[cur + 4u64] == 41u8 {
+        let p = cur + 5u64
+        if p < n && (b[p] == 32u8 || b[p] == 45u8 || b[p] == 46u8) {
+            p += 1u64
+        }
+        if p + 8u64 <= n && is_digit(b[p]) && is_digit(b[p + 1u64]) && is_digit(b[p + 2u64]) && (b[p + 3u64] == 45u8 || b[p + 3u64] == 46u8 || b[p + 3u64] == 32u8) && is_digit(b[p + 4u64]) && is_digit(b[p + 5u64]) && is_digit(b[p + 6u64]) && is_digit(b[p + 7u64]) && is_word_boundary_right(b, p + 8u64) {
+            return p + 8u64 - pos
+        }
+    }
+    // Pattern B: NNN[-.]NNN[-.]NNNN (10-digit)
+    if cur + 12u64 <= n && is_digit(b[cur]) && is_digit(b[cur + 1u64]) && is_digit(b[cur + 2u64]) && (b[cur + 3u64] == 45u8 || b[cur + 3u64] == 46u8) && is_digit(b[cur + 4u64]) && is_digit(b[cur + 5u64]) && is_digit(b[cur + 6u64]) && (b[cur + 7u64] == 45u8 || b[cur + 7u64] == 46u8) && is_digit(b[cur + 8u64]) && is_digit(b[cur + 9u64]) && is_digit(b[cur + 10u64]) && is_digit(b[cur + 11u64]) && is_word_boundary_right(b, cur + 12u64) {
+        return cur + 12u64 - pos
+    }
+    // Pattern C: 7-digit local phone `NNN-NNNN`
+    if cur == pos && cur + 8u64 <= n && is_digit(b[cur]) && is_digit(b[cur + 1u64]) && is_digit(b[cur + 2u64]) && b[cur + 3u64] == 45u8 && is_digit(b[cur + 4u64]) && is_digit(b[cur + 5u64]) && is_digit(b[cur + 6u64]) && is_digit(b[cur + 7u64]) && is_word_boundary_right(b, cur + 8u64) {
+        return 8u64
+    }
+    0u64
+}
+
+/// Checks for embedded ISO-8601 date (`YYYY-MM-DD`, optionally followed by `Thh:mm(:ss(.fff)?)?(Z|[+-]hh:mm)?`) at `pos`.
+priv fn match_iso_date_in_text(b: [u8], pos: u64) -> u64 {
+    let n = b.len()
+    if pos + 10u64 > n || !is_word_boundary_left(b, pos) {
+        return 0u64
+    }
+    if parse_iso8601_date_bytes(b[pos..pos + 10u64]).is_none() {
+        return 0u64
+    }
+    let end = pos + 10u64
+    // Optional time + timezone suffix: Thh:mm(:ss(.fff)?)?(Z|[+-]hh:mm)?
+    if end + 6u64 <= n && b[end] == 84u8 && is_digit(b[end + 1u64]) && is_digit(b[end + 2u64]) && b[end + 3u64] == 58u8 && is_digit(b[end + 4u64]) && is_digit(b[end + 5u64]) {
+        end += 6u64
+        if end + 3u64 <= n && b[end] == 58u8 && is_digit(b[end + 1u64]) && is_digit(b[end + 2u64]) {
+            end += 3u64
+            if end < n && b[end] == 46u8 {
+                let fstart = end + 1u64
+                let fp = fstart
+                while fp < n && is_digit(b[fp]) {
+                    fp += 1u64
+                }
+                if fp > fstart {
+                    end = fp
+                }
+            }
+        }
+        if end < n && b[end] == 90u8 {
+            end += 1u64
+        } else if end + 6u64 <= n && (b[end] == 43u8 || b[end] == 45u8) && is_digit(b[end + 1u64]) && is_digit(b[end + 2u64]) && b[end + 3u64] == 58u8 && is_digit(b[end + 4u64]) && is_digit(b[end + 5u64]) {
+            end += 6u64
+        }
+    }
+    if !is_word_boundary_right(b, end) {
+        return 0u64
+    }
+    end - pos
+}
+
+/// Checks for embedded US calendar date (`M/D/YYYY` or `MM/DD/YYYY`) at `pos`.
+priv fn match_us_date_in_text(b: [u8], pos: u64) -> u64 {
+    let n = b.len()
+    if pos + 8u64 > n || !is_digit(b[pos]) || !is_word_boundary_left(b, pos) {
+        return 0u64
+    }
+    let cur = pos
+    let m: u64 = 0u64
+    let md: u64 = 0u64
+    while cur < n && is_digit(b[cur]) && md < 2u64 {
+        m = m * 10u64 + (b[cur] - 48u8).to_u64()
+        cur += 1u64
+        md += 1u64
+    }
+    if md == 0u64 || m < 1u64 || m > 12u64 || cur >= n || b[cur] != 47u8 {
+        return 0u64
+    }
+    cur += 1u64
+    let d: u64 = 0u64
+    let dd: u64 = 0u64
+    while cur < n && is_digit(b[cur]) && dd < 2u64 {
+        d = d * 10u64 + (b[cur] - 48u8).to_u64()
+        cur += 1u64
+        dd += 1u64
+    }
+    if dd == 0u64 || cur >= n || b[cur] != 47u8 {
+        return 0u64
+    }
+    cur += 1u64
+    if cur + 4u64 > n {
+        return 0u64
+    }
+    let y: u64 = 0u64
+    let yd: u64 = 0u64
+    while yd < 4u64 {
+        if !is_digit(b[cur + yd]) {
+            return 0u64
+        }
+        y = y * 10u64 + (b[cur + yd] - 48u8).to_u64()
+        yd += 1u64
+    }
+    cur += 4u64
+    if y < 1900u64 || y > 2199u64 || d < 1u64 || d > days_in_month(y, m) || !is_word_boundary_right(b, cur) {
+        return 0u64
+    }
+    cur - pos
+}
+
+/// Result of free-text Safe Harbor scanning.
+@derive(Show)
+pub struct TextRedactionResult {
+    pub text: str,
+    pub ssn_count: u64,
+    pub email_count: u64,
+    pub phone_count: u64,
+    pub url_count: u64,
+    pub ip_count: u64,
+    pub date_count: u64,
+}
+
+/// Scans free text (`text.div`, `note[].text`, `conclusion`, `valueString`, etc.) and redacts
+/// embedded SSNs, emails, phone numbers, URLs, IPv4 addresses, and ISO/US calendar dates
+/// while preserving the canonical FHIR R4 XHTML namespace `http://www.w3.org/1999/xhtml`.
+pub fn redact_free_text(input: str) -> TextRedactionResult {
+    let b: [u8] = input
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32u64)
+    let ssns: u64 = 0u64
+    let emails: u64 = 0u64
+    let phones: u64 = 0u64
+    let urls: u64 = 0u64
+    let ips: u64 = 0u64
+    let dates: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let ulen = match_url_at(b, i)
+        if ulen > 0u64 {
+            let url_slice = b[i..i + ulen]
+            if bytes_eq_str(url_slice, "http://www.w3.org/1999/xhtml") || bytes_eq_str(url_slice, "https://www.w3.org/1999/xhtml") {
+                out.push_bytes(url_slice)
+            } else {
+                out.push_str("[REDACTED-URL]")
+                urls += 1u64
+            }
+            i += ulen
+            continue
+        }
+        let elen = match_email_at(b, i)
+        if elen > 0u64 {
+            out.push_str("[REDACTED-EMAIL]")
+            emails += 1u64
+            i += elen
+            continue
+        }
+        let dlen = match_iso_date_in_text(b, i)
+        if dlen > 0u64 {
+            out.push_str("[REDACTED-DATE]")
+            dates += 1u64
+            i += dlen
+            continue
+        }
+        let uslen = match_us_date_in_text(b, i)
+        if uslen > 0u64 {
+            out.push_str("[REDACTED-DATE]")
+            dates += 1u64
+            i += uslen
+            continue
+        }
+        let slen = match_ssn_at(b, i)
+        if slen > 0u64 {
+            out.push_str("[REDACTED-SSN]")
+            ssns += 1u64
+            i += slen
+            continue
+        }
+        let ilen = match_ipv4_at(b, i)
+        if ilen > 0u64 {
+            out.push_str("[REDACTED-IP]")
+            ips += 1u64
+            i += ilen
+            continue
+        }
+        let plen = match_phone_at(b, i)
+        if plen > 0u64 {
+            out.push_str("[REDACTED-PHONE]")
+            phones += 1u64
+            i += plen
+            continue
+        }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    let cleaned = out.to_str() catch { std.Malformed { .. } => "[REDACTED]" }
+    TextRedactionResult {
+        text: cleaned,
+        ssn_count: ssns,
+        email_count: emails,
+        phone_count: phones,
+        url_count: urls,
+        ip_count: ips,
+        date_count: dates,
+    }
+}
+
+priv fn kind_label(k: std.json.Kind) -> str {
+    match k {
+        .Null => "null"
+        .Bool => "boolean"
+        .Number => "number"
+        .Str => "string"
+        .Array => "array"
+        .Object => "object"
+    }
+}
+
+priv fn bytes_ends_with(raw: [u8], suffix_str: str) -> bool {
+    let suf: [u8] = suffix_str
+    if raw.len() < suf.len() {
+        return false
+    }
+    let off = raw.len() - suf.len()
+    let i: u64 = 0u64
+    while i < suf.len() {
+        if raw[off + i] != suf[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Extracts the final FHIR field name from a path, stripping any trailing `[N]` array index.
+/// E.g., `"Bundle.entry[1].resource.performer[0]"` -> `"performer"`, `"Organization.contact[0]"` -> `"contact"`.
+priv fn last_field_segment(path: str) -> str {
+    let b: [u8] = path
+    let end = b.len()
+    while end > 0u64 && b[end - 1u64] == 93u8 {
+        let p = end - 1u64
+        while p > 0u64 && b[p] != 91u8 {
+            p -= 1u64
+        }
+        if b[p] == 91u8 {
+            end = p
+        } else {
+            break ()
+        }
+    }
+    let start = end
+    while start > 0u64 && b[start - 1u64] != 46u8 {
+        start -= 1u64
+    }
+    if start >= end {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    out.push_bytes(b[start..end])
+    out.to_str() ?? path.clone()
+}
+
+/// Returns `true` if `s` is a sub-year ISO-8601 date (`YYYY-MM`, `YYYY-MM-DD`) or dateTime
+/// (`YYYY-MM-DDT...`) — fail-closed detection independent of FHIR field naming.
+priv fn is_subyear_iso8601(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len()
+    if n == 7u64 || n == 10u64 {
+        return parse_iso8601_date_bytes(b).is_some()
+    }
+    if n >= 11u64 && b[10u64] == 84u8 {
+        return parse_iso8601_date_bytes(b[0u64..10u64]).is_some()
+    }
+    false
+}
+
+/// Fail-closed check for any FHIR Identifier field (`identifier`, `valueIdentifier`, `*Identifier`).
+priv fn is_identifier_key_raw(f: std.json.Field) -> bool {
+    f.key_eq("identifier") || f.key_eq("valueIdentifier") || bytes_ends_with(f.key_raw, "Identifier")
+}
+
+/// Fail-closed check for any FHIR Address field (`address`, `valueAddress`, `*Address` e.g. `locationAddress`).
+priv fn is_address_key_raw(f: std.json.Field) -> bool {
+    f.key_eq("address") || f.key_eq("valueAddress") || bytes_ends_with(f.key_raw, "Address")
+}
+
+/// Fail-closed check for FHIR Age Quantity keys (`*Age`: `onsetAge`, `abatementAge`, `valueAge`, `ageAge`, `deceasedAge`).
+priv fn is_age_key_raw(f: std.json.Field) -> bool {
+    bytes_ends_with(f.key_raw, "Age")
+}
+
+/// Check for FHIR Age Range keys (`onsetRange`, `ageRange`, `abatementRange`, `*AgeRange`).
+priv fn is_age_range_key_raw(f: std.json.Field) -> bool {
+    f.key_eq("onsetRange") || f.key_eq("ageRange") || f.key_eq("abatementRange") || bytes_ends_with(f.key_raw, "AgeRange")
+}
+
+/// Strips `?query...` from a URL/reference string, returning the prefix before `?`.
+priv fn strip_query_string(s: str) -> str {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 63u8 {
+            if i == 0u64 {
+                return "[REDACTED-URL]"
+            }
+            let out = std.bytes.Bytes.with_capacity(i)
+            out.push_bytes(b[0u64..i])
+            return out.to_str() ?? "[REDACTED-URL]"
+        }
+        i += 1u64
+    }
+    s.clone()
+}
+
+/// Optional HL7 FHIR R4 `instant` fields (`YYYY-MM-DDThh:mm:ss(.fff)?(Z|[+-]hh:mm)`),
+/// including `timestamp`, `issued`, `lastUpdated`, `lastModified`, `ifModifiedSince`, and any `*Instant` (`effectiveInstant`, `valueInstant`).
+/// In `YearOnly` mode these must be omitted (never truncated to invalid `"YYYY"`).
+priv fn is_optional_instant_key_raw(f: std.json.Field) -> bool {
+    f.key_eq("timestamp") || f.key_eq("issued") || f.key_eq("lastUpdated") || f.key_eq("lastModified") || f.key_eq("ifModifiedSince") || bytes_ends_with(f.key_raw, "Instant")
+}
+
+/// Known clinical date keys (supplemented by fail-closed `is_subyear_iso8601` value detection on every non-structural string).
+priv fn is_clinical_date_key_raw(f: std.json.Field) -> bool {
+    if f.key_eq("start") || f.key_eq("end") || f.key_eq("time") || f.key_eq("authoredOn") || f.key_eq("recorded") || f.key_eq("created") || f.key_eq("creation") || f.key_eq("sent") || f.key_eq("date") || f.key_eq("dateTime") || f.key_eq("started") || f.key_eq("receivedTime") || f.key_eq("lastOccurrence") || f.key_eq("received") || f.key_eq("when") || f.key_eq("dateAsserted") || f.key_eq("whenHandedOver") || f.key_eq("whenPrepared") {
+        return true
+    }
+    bytes_ends_with(f.key_raw, "DateTime") || bytes_ends_with(f.key_raw, "Date")
+}
+
+/// Returns `true` iff `b` is an empty JSON object (`{}`) or empty JSON array (`[]`).
+priv fn is_empty_container_bytes(b: [u8]) -> bool {
+    b.len() == 2u64 && ((b[0u64] == 123u8 && b[1u64] == 125u8) || (b[0u64] == 91u8 && b[1u64] == 93u8))
+}
+
+/// Returns `true` iff parent field segment names an Attachment field (`attachment`, `presentedForm`, `photo`, or `*Attachment`).
+priv fn is_attachment_parent_seg(seg: str) -> bool {
+    seg == "attachment" || seg == "presentedForm" || seg == "photo" || seg.ends_with("Attachment")
+}
+
+/// Structural keys whose string values are protocol/terminology metadata rather than dates or free text.
+priv fn is_structural_string_key_raw(f: std.json.Field) -> bool {
+    f.key_eq("resourceType") || f.key_eq("id") || f.key_eq("status") || f.key_eq("intent") || f.key_eq("type") || f.key_eq("system") || f.key_eq("code") || f.key_eq("unit") || f.key_eq("use") || f.key_eq("gender") || f.key_eq("language") || f.key_eq("version") || f.key_eq("versionId") || f.key_eq("profile") || f.key_eq("url") || f.key_eq("contentType") || f.key_eq("hash") || f.key_eq("reference") || f.key_eq("fullUrl") || f.key_eq("state") || f.key_eq("country") || f.key_eq("postalCode") || f.key_eq("mode") || f.key_eq("relation")
+}
+
+/// Returns `true` if the extension object's `url` names a prohibited direct-identifier extension
+/// such as `patient-mothersMaidenName`.
+priv fn is_prohibited_extension_object(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if c.kind()? != .Object {
+        return false
+    }
+    let iter = c
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if f.key_eq("url") && f.value.kind()? == .Str {
+            let u_lo = std.text.ascii_lower_str(f.value.as_str()?)
+            if u_lo.contains("mothersmaidenname") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn emit_audit(entry: AuditEntry) needs { AuditCap } {
+    AuditCap.record(entry)
+}
+
+priv fn emit_free_text_audits(fp: str, red: TextRedactionResult) needs { AuditCap } {
+    if red.ssn_count > 0u64 {
+        emit_audit(AuditEntry { path: fp.clone(), rule: "SH-07", category: "Free-Text SSN", original_type: "string", action: "redacted_${red.ssn_count}_match" })
+    }
+    if red.email_count > 0u64 {
+        emit_audit(AuditEntry { path: fp.clone(), rule: "SH-06", category: "Free-Text Email", original_type: "string", action: "redacted_${red.email_count}_match" })
+    }
+    if red.phone_count > 0u64 {
+        emit_audit(AuditEntry { path: fp.clone(), rule: "SH-04", category: "Free-Text Phone", original_type: "string", action: "redacted_${red.phone_count}_match" })
+    }
+    if red.url_count > 0u64 {
+        emit_audit(AuditEntry { path: fp.clone(), rule: "SH-14", category: "Free-Text URL", original_type: "string", action: "redacted_${red.url_count}_match" })
+    }
+    if red.ip_count > 0u64 {
+        emit_audit(AuditEntry { path: fp.clone(), rule: "SH-15", category: "Free-Text IPv4", original_type: "string", action: "redacted_${red.ip_count}_match" })
+    }
+    if red.date_count > 0u64 {
+        emit_audit(AuditEntry { path: fp.clone(), rule: "SH-03", category: "Free-Text Date", original_type: "string", action: "redacted_${red.date_count}_match" })
+    }
+}
+
+priv fn emit_deid_address_item(
+    c: std.json.Cursor,
+    path: str,
+    depth: u64,
+    mut ctx: DeidContext,
+    mut out: std.bytes.Bytes,
+) needs { DeidPolicyCap, AuditCap } fails { std.json.Bad } {
+    if depth > MAX_JSON_DEPTH {
+        ctx.depth_exceeded = true
+        return ()
+    }
+    let ak = c.kind()?
+    if ak != .Object {
+        if ak != .Null && ak != .Array {
+            emit_audit(AuditEntry { path: path.clone(), rule: "SH-02", category: "Address (Bare Scalar)", original_type: kind_label(ak), action: "redacted" })
+            out.push_str("\"[REDACTED]\"")
+        } else {
+            out.push_bytes(c.raw()?)
+        }
+        return ()
+    }
+    out.push_byte(123u8)
+    let iter = c
+    let first: bool = true
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if f.key_eq("line") || f.key_eq("city") || f.key_eq("district") || f.key_eq("text") || f.key_eq("period") {
+            let k = f.key_str()?
+            let ot = kind_label(f.value.kind()?)
+            emit_audit(AuditEntry { path: "$path.$k", rule: "SH-02", category: "Geographic Subdivision", original_type: ot, action: "removed" })
+        } else if f.key_eq("extension") {
+            let ot = kind_label(f.value.kind()?)
+            emit_audit(AuditEntry { path: "$path.extension", rule: "SH-02-GEO", category: "Address Extension / Geolocation", original_type: ot, action: "removed" })
+        } else if f.key_raw.len() > 0u64 && f.key_raw[0u64] == 95u8 {
+            // Drop `_`-prefixed address primitive extensions (`_line`, `_city`, `_district`, `_text`, `_postalCode`)
+            let k = f.key_str()?
+            let ot = kind_label(f.value.kind()?)
+            emit_audit(AuditEntry { path: "$path.$k", rule: "SH-02-GEO", category: "Address Primitive Extension", original_type: ot, action: "removed" })
+        } else if f.key_eq("postalCode") {
+            if f.value.kind()? == .Str {
+                let raw_zip = f.value.as_str()?
+                let (z3, low_pop) = safe_harbor_zip3(raw_zip)
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_str("\"postalCode\":")
+                std.json.push_str(mut out, z3)
+                if low_pop {
+                    emit_audit(AuditEntry { path: "$path.postalCode", rule: "SH-02-ZIP-LOWPOP", category: "Low-Population 3-Digit ZIP (<20k)", original_type: "string", action: "mapped_to_000" })
+                } else {
+                    emit_audit(AuditEntry { path: "$path.postalCode", rule: "SH-02-ZIP3", category: "Postal Code", original_type: "string", action: "truncated_to_3_digits" })
+                }
+            }
+        } else {
+            let vk = f.value.kind()?
+            if vk == .Object || vk == .Array {
+                let k = f.key_str()?
+                let child_buf = std.bytes.Bytes.with_capacity(64u64)
+                emit_deid_value(f.value, "$path.$k", depth + 1u64, mut ctx, mut child_buf)?
+                if !is_empty_container_bytes(child_buf.view_of()) {
+                    if !first { out.push_byte(44u8) }
+                    first = false
+                    out.push_byte(34u8)
+                    out.push_bytes(f.key_raw)
+                    out.push_str("\":")
+                    out.push_bytes(child_buf.view_of())
+                }
+            } else {
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_byte(34u8)
+                out.push_bytes(f.key_raw)
+                out.push_str("\":")
+                out.push_bytes(f.value.raw()?)
+            }
+        }
+    }
+    out.push_byte(125u8)
+}
+
+priv fn is_ssn_identifier(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let iter = c
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if f.key_eq("system") && f.value.kind()? == .Str {
+            let sys_lo = std.text.ascii_lower_str(f.value.as_str()?)
+            if sys_lo.contains("ssn") || sys_lo.contains("social-security") {
+                return true
+            }
+        } else if f.key_eq("value") && f.value.kind()? == .Str {
+            let vb = f.value.as_str_raw()?
+            if vb.len() == 11u64 && match_ssn_at(vb, 0u64) == 11u64 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn emit_deid_identifier_item(
+    c: std.json.Cursor,
+    path: str,
+    depth: u64,
+    mut ctx: DeidContext,
+    mut out: std.bytes.Bytes,
+) needs { DeidPolicyCap, AuditCap } fails { std.json.Bad } {
+    if depth > MAX_JSON_DEPTH {
+        ctx.depth_exceeded = true
+        return ()
+    }
+    let ik = c.kind()?
+    if ik != .Object {
+        if ik != .Null && ik != .Array {
+            let raw_val = if ik == .Str { c.as_str()? } else { std.text.from_utf8_slice(c.raw()?) ?? "" }
+            let salt = DeidPolicyCap.pseudonym_salt()
+            let repl = if salt.is_empty() { "[REDACTED]" } else { pseudonymize_value(salt, raw_val) }
+            let act = if salt.is_empty() { "redacted" } else { "pseudonymized_keyed_sha256" }
+            emit_audit(AuditEntry { path: path.clone(), rule: "SH-08", category: "Direct Identifier (Bare Scalar)", original_type: kind_label(ik), action: act })
+            std.json.push_str(mut out, repl)
+        } else {
+            out.push_bytes(c.raw()?)
+        }
+        return ()
+    }
+    let is_ssn = is_ssn_identifier(c)?
+    let strict = DeidPolicyCap.strict_mode()
+    let salt = DeidPolicyCap.pseudonym_salt()
+    out.push_byte(123u8)
+    let iter = c
+    let first: bool = true
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        let fvk = f.value.kind()?
+        if f.key_eq("value") && fvk != .Null && fvk != .Object && fvk != .Array {
+            let raw_val = if fvk == .Str { f.value.as_str()? } else { std.text.from_utf8_slice(f.value.raw()?) ?? "" }
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str("\"value\":")
+            let rule = if is_ssn { "SH-07" } else { "SH-08" }
+            let cat = if is_ssn { "Social Security Number" } else { "Medical Record / Direct Identifier" }
+            if salt.is_empty() || (is_ssn && strict) {
+                std.json.push_str(mut out, "[REDACTED]")
+                emit_audit(AuditEntry { path: "$path.value", rule, category: cat, original_type: kind_label(fvk), action: "redacted" })
+            } else {
+                let pseudo = pseudonymize_value(salt, raw_val)
+                std.json.push_str(mut out, pseudo)
+                emit_audit(AuditEntry { path: "$path.value", rule, category: cat, original_type: kind_label(fvk), action: "pseudonymized_keyed_sha256" })
+            }
+        } else if f.key_raw.len() > 0u64 && f.key_raw[0u64] == 95u8 {
+            // Drop `_`-prefixed Identifier primitive extensions (`_value`, etc., which can hold rendered MRNs)
+            let k = f.key_str()?
+            let ot = kind_label(f.value.kind()?)
+            emit_audit(AuditEntry { path: "$path.$k", rule: "SH-08", category: "Identifier Primitive Extension", original_type: ot, action: "removed" })
+        } else {
+            let vk = f.value.kind()?
+            if vk == .Object || vk == .Array {
+                let k = f.key_str()?
+                let child_buf = std.bytes.Bytes.with_capacity(64u64)
+                emit_deid_value(f.value, "$path.$k", depth + 1u64, mut ctx, mut child_buf)?
+                if !is_empty_container_bytes(child_buf.view_of()) {
+                    if !first { out.push_byte(44u8) }
+                    first = false
+                    out.push_byte(34u8)
+                    out.push_bytes(f.key_raw)
+                    out.push_str("\":")
+                    out.push_bytes(child_buf.view_of())
+                }
+            } else {
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_byte(34u8)
+                out.push_bytes(f.key_raw)
+                out.push_str("\":")
+                out.push_bytes(f.value.raw()?)
+            }
+        }
+    }
+    out.push_byte(125u8)
+}
+
+priv fn is_years_age_unit(u: str) -> bool {
+    if u.is_empty() {
+        return true
+    }
+    let lo = std.text.ascii_lower_str(u)
+    match lo {
+        "a" | "yr" | "yrs" | "year" | "years" => true
+        _ => false
+    }
+}
+
+/// Caps FHIR `Age` Quantity objects (`onsetAge`, `abatementAge`, `valueAge`) when `value > 89`
+/// and units are years or unspecified.
+priv fn emit_deid_age_object(
+    c: std.json.Cursor,
+    path: str,
+    depth: u64,
+    mut ctx: DeidContext,
+    mut out: std.bytes.Bytes,
+) needs { DeidPolicyCap, AuditCap } fails { std.json.Bad } {
+    if depth > MAX_JSON_DEPTH {
+        ctx.depth_exceeded = true
+        return ()
+    }
+    if c.kind()? != .Object {
+        out.push_bytes(c.raw()?)
+        return ()
+    }
+    let unit_str: str = ""
+    let code_str: str = ""
+    let peek = c
+    loop {
+        let .Some(pf) = peek.next_field()? else { break () }
+        if pf.key_eq("unit") && pf.value.kind()? == .Str {
+            unit_str = pf.value.as_str()?
+        } else if pf.key_eq("code") && pf.value.kind()? == .Str {
+            code_str = pf.value.as_str()?
+        }
+    }
+    let in_years = if !code_str.is_empty() { is_years_age_unit(code_str) } else { is_years_age_unit(unit_str) }
+
+    out.push_byte(123u8)
+    let iter = c
+    let first: bool = true
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if f.key_eq("value") && f.value.kind()? == .Number && in_years {
+            let num = f.value.as_f64()?
+            if num > 89.0 {
+                ctx.age_90_plus = true
+                emit_audit(AuditEntry { path: "$path.value", rule: "SH-03-AGE90", category: "Age Quantity (> 89)", original_type: "number", action: "capped_to_89" })
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_str("\"value\":89")
+                continue
+            }
+        }
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_byte(34u8)
+        out.push_bytes(f.key_raw)
+        out.push_str("\":")
+        let vk = f.value.kind()?
+        if vk == .Object || vk == .Array {
+            let k = f.key_str()?
+            emit_deid_value(f.value, "$path.$k", depth + 1u64, mut ctx, mut out)?
+        } else {
+            out.push_bytes(f.value.raw()?)
+        }
+    }
+    out.push_byte(125u8)
+}
+
+/// Caps `low.value` and `high.value` > 89 years inside FHIR age Range objects (`onsetRange`, `ageRange`, `abatementRange`).
+priv fn emit_deid_age_range_object(
+    c: std.json.Cursor,
+    path: str,
+    depth: u64,
+    mut ctx: DeidContext,
+    mut out: std.bytes.Bytes,
+) needs { DeidPolicyCap, AuditCap } fails { std.json.Bad } {
+    if depth > MAX_JSON_DEPTH {
+        ctx.depth_exceeded = true
+        return ()
+    }
+    if c.kind()? != .Object {
+        out.push_bytes(c.raw()?)
+        return ()
+    }
+    out.push_byte(123u8)
+    let iter = c
+    let first: bool = true
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if (f.key_eq("low") || f.key_eq("high")) && f.value.kind()? == .Object {
+            let k = f.key_str()?
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_byte(34u8)
+            out.push_bytes(f.key_raw)
+            out.push_str("\":")
+            emit_deid_age_object(f.value, "$path.$k", depth + 1u64, mut ctx, mut out)?
+        } else {
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_byte(34u8)
+            out.push_bytes(f.key_raw)
+            out.push_str("\":")
+            let vk = f.value.kind()?
+            if vk == .Object || vk == .Array {
+                let k = f.key_str()?
+                emit_deid_value(f.value, "$path.$k", depth + 1u64, mut ctx, mut out)?
+            } else {
+                out.push_bytes(f.value.raw()?)
+            }
+        }
+    }
+    out.push_byte(125u8)
+}
+
+priv fn redact_date_value(raw_dt: str, mut ctx: DeidContext) -> (str, str, str) needs { DeidPolicyCap } {
+    let ref_year = DeidPolicyCap.reference_year()
+    let cap_year = if ref_year > 90u64 { ref_year - 90u64 } else { 1935u64 }
+    if extract_year_u64(raw_dt) is .Some(yr) {
+        if yr <= cap_year {
+            ctx.age_90_plus = true
+            let capped = format_year_4(cap_year)
+            return (capped.clone(), "SH-03-AGE90", "capped_to_age_90_plus_bucket_$capped")
+        }
+    }
+    match DeidPolicyCap.date_mode() {
+        .YearOnly => {
+            let y = extract_year_prefix(raw_dt)
+            let cleaned = if y.is_empty() { "[REDACTED-DATE]" } else { y }
+            (cleaned, "SH-03", "generalized_to_year_only")
+        }
+        .DateShift { days } => {
+            let shifted = shift_iso8601_date(raw_dt, days)
+            if extract_year_u64(shifted) is .Some(syr) {
+                if syr <= cap_year {
+                    ctx.age_90_plus = true
+                    let capped = format_year_4(cap_year)
+                    return (capped.clone(), "SH-03-AGE90", "capped_to_age_90_plus_bucket_$capped")
+                }
+            }
+            let cleaned = if shifted.is_empty() { "[REDACTED-DATE]" } else { shifted }
+            (cleaned, "SH-03", "shifted_days_$days")
+        }
+    }
+}
+
+priv fn emit_deid_value(
+    c: std.json.Cursor,
+    path: str,
+    depth: u64,
+    mut ctx: DeidContext,
+    mut out: std.bytes.Bytes,
+) needs { DeidPolicyCap, AuditCap } fails { std.json.Bad } {
+    if depth > MAX_JSON_DEPTH {
+        ctx.depth_exceeded = true
+        return ()
+    }
+    let k = c.kind()?
+    match k {
+        .Object => emit_deid_object(c, path, depth, mut ctx, mut out)?
+        .Array => {
+            let arr_seg = last_field_segment(path)
+            let is_structural_arr = arr_seg == "profile"
+            out.push_byte(91u8)
+            let iter = c
+            let idx: u64 = 0u64
+            let emitted: u64 = 0u64
+            loop {
+                let .Some(elem) = iter.next_elem()? else { break () }
+                if ctx.depth_exceeded { break () }
+                let ep = "$path[$idx]"
+                let ek = elem.kind()?
+                if ek == .Str && !is_structural_arr {
+                    if emitted > 0u64 { out.push_byte(44u8) }
+                    let raw_s = elem.as_str()?
+                    if is_subyear_iso8601(raw_s) {
+                        let (cleaned_dt, rule, action) = redact_date_value(raw_s, mut ctx)
+                        emit_audit(AuditEntry { path: ep, rule, category: "Clinical Date (Array)", original_type: "string", action })
+                        std.json.push_str(mut out, cleaned_dt)
+                    } else {
+                        let red = redact_free_text(raw_s)
+                        let any_hit = red.ssn_count > 0u64 || red.email_count > 0u64 || red.phone_count > 0u64 || red.url_count > 0u64 || red.ip_count > 0u64 || red.date_count > 0u64
+                        if any_hit {
+                            emit_free_text_audits(ep, red)
+                            std.json.push_str(mut out, red.text)
+                        } else {
+                            out.push_bytes(elem.raw()?)
+                        }
+                    }
+                    emitted += 1u64
+                } else if ek == .Object || ek == .Array {
+                    let elem_buf = std.bytes.Bytes.with_capacity(64u64)
+                    emit_deid_value(elem, ep, depth + 1u64, mut ctx, mut elem_buf)?
+                    if !is_empty_container_bytes(elem_buf.view_of()) {
+                        if emitted > 0u64 { out.push_byte(44u8) }
+                        out.push_bytes(elem_buf.view_of())
+                        emitted += 1u64
+                    }
+                } else {
+                    if emitted > 0u64 { out.push_byte(44u8) }
+                    emit_deid_value(elem, ep, depth + 1u64, mut ctx, mut out)?
+                    emitted += 1u64
+                }
+                idx += 1u64
+            }
+            out.push_byte(93u8)
+        }
+        _ => out.push_bytes(c.raw()?)
+    }
+}
+
+priv fn emit_deid_extension_array(
+    arr: std.json.Cursor,
+    fp: str,
+    append_age90: bool,
+    depth: u64,
+    mut ctx: DeidContext,
+    mut out: std.bytes.Bytes,
+) -> bool needs { DeidPolicyCap, AuditCap } fails { std.json.Bad } {
+    if depth > MAX_JSON_DEPTH {
+        ctx.depth_exceeded = true
+        return false
+    }
+    let body = std.bytes.Bytes.with_capacity(64u64)
+    let eiter = arr
+    let eidx: u64 = 0u64
+    let emitted: u64 = 0u64
+    loop {
+        let .Some(eelem) = eiter.next_elem()? else { break () }
+        if ctx.depth_exceeded { break () }
+        if is_prohibited_extension_object(eelem)? {
+            emit_audit(AuditEntry {
+                path: "$fp[$eidx]",
+                rule: "SH-01",
+                category: "Mother's Maiden Name Extension",
+                original_type: "object",
+                action: "removed",
+            })
+            eidx += 1u64
+            continue
+        }
+        let elem_buf = std.bytes.Bytes.with_capacity(64u64)
+        emit_deid_value(eelem, "$fp[$eidx]", depth + 1u64, mut ctx, mut elem_buf)?
+        if !is_empty_container_bytes(elem_buf.view_of()) {
+            if emitted > 0u64 { body.push_byte(44u8) }
+            body.push_bytes(elem_buf.view_of())
+            emitted += 1u64
+        }
+        eidx += 1u64
+    }
+    if append_age90 {
+        if emitted > 0u64 { body.push_byte(44u8) }
+        body.push_str("{\"url\":\"https://blood-fhir.dev/StructureDefinition/age-90-plus\",\"valueBoolean\":true}")
+        emitted += 1u64
+    }
+    if emitted == 0u64 {
+        return false
+    }
+    out.push_str("\"extension\":[")
+    out.push_bytes(body.view_of())
+    out.push_byte(93u8)
+    true
+}
+
+priv fn emit_deid_object(
+    c: std.json.Cursor,
+    path: str,
+    depth: u64,
+    mut ctx: DeidContext,
+    mut out: std.bytes.Bytes,
+) needs { DeidPolicyCap, AuditCap } fails { std.json.Bad } {
+    if depth > MAX_JSON_DEPTH {
+        ctx.depth_exceeded = true
+        return ()
+    }
+    let parent_seg = last_field_segment(path)
+    // Single lightweight pre-scan to classify object role (`resourceType`, `Coding`, `Attachment`, `birthTime` extension, Patient `birthDate` cap, Bundle `entry[].fullUrl`).
+    let is_patient: bool = false
+    let is_person_rt: bool = false
+    let is_bundle_rt: bool = false
+    let has_code_or_system: bool = false
+    let has_ident: bool = false
+    let will_keep_ref: bool = false
+    let has_content_type: bool = false
+    let has_data: bool = false
+    let has_url: bool = false
+    let has_title: bool = false
+    let has_att_sibling: bool = false
+    let is_birthtime_ext: bool = false
+    let rt_prefix: str = ""
+    let has_existing_extension: bool = false
+    let will_cap_age90: bool = false
+    let bundle_entry_opt: Option<std.json.Cursor> = .None
+    let peek = c
+    loop {
+        let .Some(pf) = peek.next_field()? else { break () }
+        if pf.key_eq("resourceType") && pf.value.kind()? == .Str {
+            let rtv = pf.value.as_str()?
+            is_patient = rtv == "Patient"
+            is_bundle_rt = rtv == "Bundle"
+            is_person_rt = is_patient || rtv == "Person" || rtv == "Practitioner" || rtv == "RelatedPerson"
+            if path.is_empty() {
+                rt_prefix = rtv
+            }
+        } else if pf.key_eq("entry") {
+            bundle_entry_opt = .Some(pf.value)
+        } else if pf.key_eq("reference") && pf.value.kind()? == .Str {
+            let r = pf.value.as_str()?
+            if r.contains("?") {
+                will_keep_ref = false
+            } else if r.starts_with("http://") || r.starts_with("https://") {
+                will_keep_ref = ctx.bundle_full_urls.contains(r)
+            } else {
+                will_keep_ref = true
+            }
+        } else if is_identifier_key_raw(pf) {
+            has_ident = true
+        } else if pf.key_eq("code") || pf.key_eq("system") {
+            has_code_or_system = true
+        } else if pf.key_eq("contentType") {
+            has_content_type = true
+        } else if pf.key_eq("data") {
+            has_data = true
+        } else if pf.key_eq("url") {
+            has_url = true
+            has_att_sibling = true
+            if pf.value.kind()? == .Str {
+                let u_lo = std.text.ascii_lower_str(pf.value.as_str()?)
+                if u_lo.contains("birthtime") {
+                    is_birthtime_ext = true
+                }
+            }
+        } else if pf.key_eq("title") {
+            has_title = true
+            has_att_sibling = true
+        } else if pf.key_eq("hash") || pf.key_eq("size") || pf.key_eq("creation") {
+            has_att_sibling = true
+        } else if pf.key_eq("extension") {
+            has_existing_extension = true
+        } else if pf.key_eq("birthDate") && pf.value.kind()? == .Str {
+            let raw_bd_pre = pf.value.as_str()?
+            let ref_y = DeidPolicyCap.reference_year()
+            let cap_y = if ref_y > 90u64 { ref_y - 90u64 } else { 1935u64 }
+            if extract_year_u64(raw_bd_pre) is .Some(by_pre) {
+                if by_pre <= cap_y {
+                    will_cap_age90 = true
+                }
+            }
+        }
+    }
+    if is_bundle_rt {
+        if bundle_entry_opt is .Some(ec) {
+            collect_deid_bundle_full_urls(ec, mut ctx.bundle_full_urls)?
+        }
+    }
+    let has_ref_or_ident = will_keep_ref || has_ident
+    // Fail-closed shape classification:
+    // - Only `Coding` objects keep `.display`; all other objects (including display-only References anywhere) strip `.display`.
+    let is_coding_obj = has_code_or_system || parent_seg == "coding" || parent_seg == "contains" || parent_seg == "concept"
+    // - Attachment objects detected by parent key (`*Attachment`, `attachment`, `presentedForm`, `photo`, `Media.content`) OR `contentType` OR `data`+sibling OR `url`+`title`.
+    let is_attachment_obj = is_attachment_parent_seg(parent_seg) || (parent_seg == "content" && (has_url || has_data || has_title)) || has_content_type || (has_data && has_att_sibling) || (has_url && has_title)
+    let is_bundle_link_obj = parent_seg == "link"
+
+    let cur_path = if path.is_empty() { rt_prefix } else { path.clone() }
+    let is_contact_obj = parent_seg == "contact"
+    let local_age90: bool = false
+    let dropped_ref_needs_display: bool = false
+    let emitted_redacted_display: bool = false
+
+    out.push_byte(123u8)
+    let iter = c
+    let first: bool = true
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if ctx.depth_exceeded { break () }
+
+        // Human names on Patient/Person/Practitioner/RelatedPerson or inside any `contact` (including Organization.contact[0])
+        if f.key_eq("name") && (is_person_rt || is_contact_obj) {
+            let fp = if cur_path.is_empty() { "name" } else { "$cur_path.name" }
+            emit_audit(AuditEntry { path: fp, rule: "SH-01", category: "Human Name", original_type: kind_label(f.value.kind()?), action: "removed" })
+            continue
+        }
+        // Annotation.authorString
+        if f.key_eq("authorString") {
+            let fp = if cur_path.is_empty() { "authorString" } else { "$cur_path.authorString" }
+            emit_audit(AuditEntry { path: fp, rule: "SH-01", category: "Author Name (authorString)", original_type: kind_label(f.value.kind()?), action: "removed" })
+            continue
+        }
+        if f.key_eq("telecom") {
+            let fp = if cur_path.is_empty() { "telecom" } else { "$cur_path.telecom" }
+            emit_audit(AuditEntry { path: fp, rule: "SH-04/05/06", category: "Telecom (Phone/Fax/Email)", original_type: kind_label(f.value.kind()?), action: "removed" })
+            continue
+        }
+        if f.key_eq("photo") {
+            let fp = if cur_path.is_empty() { "photo" } else { "$cur_path.photo" }
+            emit_audit(AuditEntry { path: fp, rule: "SH-17", category: "Biometric / Photographic Image", original_type: kind_label(f.value.kind()?), action: "removed" })
+            continue
+        }
+        if f.key_eq("contact") && is_person_rt {
+            let fp = if cur_path.is_empty() { "contact" } else { "$cur_path.contact" }
+            emit_audit(AuditEntry { path: fp, rule: "SH-01/04", category: "Patient Contact", original_type: kind_label(f.value.kind()?), action: "removed" })
+            continue
+        }
+        // Location.position geographic coordinates (latitude/longitude/altitude)
+        if f.key_eq("position") && f.value.kind()? == .Object {
+            let fp = if cur_path.is_empty() { "position" } else { "$cur_path.position" }
+            emit_audit(AuditEntry { path: fp, rule: "SH-02-GEO", category: "Geographic Coordinates (Location.position)", original_type: "object", action: "removed" })
+            continue
+        }
+        // Extension valueHumanName / valueContactPoint
+        if f.key_eq("valueHumanName") {
+            let fp = if cur_path.is_empty() { "valueHumanName" } else { "$cur_path.valueHumanName" }
+            emit_audit(AuditEntry { path: fp, rule: "SH-01", category: "Human Name Extension", original_type: kind_label(f.value.kind()?), action: "removed" })
+            continue
+        }
+        if f.key_eq("valueContactPoint") {
+            let fp = if cur_path.is_empty() { "valueContactPoint" } else { "$cur_path.valueContactPoint" }
+            emit_audit(AuditEntry { path: fp, rule: "SH-04/05/06", category: "ContactPoint Extension", original_type: kind_label(f.value.kind()?), action: "removed" })
+            continue
+        }
+        // Coverage.subscriberId (SH-09), Device.serialNumber / udiCarrier.carrierHRF / carrierAIDC (SH-13) — any JSON scalar type
+        let f_val_kind = f.value.kind()?
+        if (f.key_eq("subscriberId") || f.key_eq("serialNumber") || f.key_eq("carrierHRF") || f.key_eq("carrierAIDC")) && f_val_kind != .Null && f_val_kind != .Object && f_val_kind != .Array {
+            let key = f.key_str()?
+            let fp = if cur_path.is_empty() { key.clone() } else { "$cur_path.$key" }
+            let raw_id = if f_val_kind == .Str { f.value.as_str()? } else { std.text.from_utf8_slice(f.value.raw()?) ?? "" }
+            let salt = DeidPolicyCap.pseudonym_salt()
+            let repl = if salt.is_empty() { "[REDACTED]" } else { pseudonymize_value(salt, raw_id) }
+            let act = if salt.is_empty() { "redacted" } else { "pseudonymized_keyed_sha256" }
+            let rule = if key == "subscriberId" { "SH-09" } else { "SH-13" }
+            let cat = if key == "subscriberId" { "Health Plan Subscriber ID" } else if key == "serialNumber" { "Device Serial Number" } else { "Device UDI Carrier" }
+            emit_audit(AuditEntry { path: fp, rule, category: cat, original_type: kind_label(f_val_kind), action: act })
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_byte(34u8)
+            out.push_bytes(f.key_raw)
+            out.push_str("\":")
+            std.json.push_str(mut out, repl)
+            continue
+        }
+        // Conditional Bundle request header (`ifNoneExist`; note `ifModifiedSince` is an R4 `instant` handled below)
+        if f.key_eq("ifNoneExist") && f.value.kind()? == .Str {
+            let fp = if cur_path.is_empty() { "ifNoneExist" } else { "$cur_path.ifNoneExist" }
+            emit_audit(AuditEntry { path: fp, rule: "SH-03/14", category: "Bundle Conditional Header", original_type: "string", action: "redacted" })
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str("\"ifNoneExist\":\"[REDACTED]\"")
+            continue
+        }
+        // Signature blocks (`Bundle.signature`, `Provenance.signature`, etc.): contain required `when` instant, `who` identity, and optional biometric `data`
+        if f.key_eq("signature") {
+            let fp = if cur_path.is_empty() { "signature" } else { "$cur_path.signature" }
+            emit_audit(AuditEntry { path: fp, rule: "SH-03/16", category: "Signature (Instant + Biometric/Identity)", original_type: kind_label(f_val_kind), action: "removed" })
+            continue
+        }
+        // FHIR `*Age` Quantity objects (`onsetAge`, `abatementAge`, `valueAge`, `ageAge`, `deceasedAge`): cap value > 89 years
+        if is_age_key_raw(f) && f.value.kind()? == .Object {
+            let key = f.key_str()?
+            let fp = if cur_path.is_empty() { key } else { "$cur_path.$key" }
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_byte(34u8)
+            out.push_bytes(f.key_raw)
+            out.push_str("\":")
+            emit_deid_age_object(f.value, fp, depth + 1u64, mut ctx, mut out)?
+            continue
+        }
+        // FHIR age Range objects (`onsetRange`, `ageRange`, `abatementRange`): cap low/high > 89 years
+        if is_age_range_key_raw(f) && f.value.kind()? == .Object {
+            let key = f.key_str()?
+            let fp = if cur_path.is_empty() { key } else { "$cur_path.$key" }
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_byte(34u8)
+            out.push_bytes(f.key_raw)
+            out.push_str("\":")
+            emit_deid_age_range_object(f.value, fp, depth + 1u64, mut ctx, mut out)?
+            continue
+        }
+        // Bundle.link[].url (searchset self/next URLs can leak query-string PHI like ?name=...&birthdate=...)
+        if is_bundle_link_obj && f.key_eq("url") && f.value.kind()? == .Str {
+            let fp = if cur_path.is_empty() { "url" } else { "$cur_path.url" }
+            emit_audit(AuditEntry { path: fp, rule: "SH-14", category: "Bundle Link URL", original_type: "string", action: "redacted_url" })
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str("\"url\":\"[REDACTED-URL]\"")
+            continue
+        }
+        // Attachment payloads (`attachment`, `presentedForm[]`, `valueAttachment`, or shape-detected Attachments)
+        if is_attachment_obj && f.key_eq("data") {
+            let fp = if cur_path.is_empty() { "data" } else { "$cur_path.data" }
+            emit_audit(AuditEntry { path: fp, rule: "SH-17/18", category: "Attachment Base64 Payload", original_type: kind_label(f.value.kind()?), action: "removed" })
+            continue
+        }
+        if is_attachment_obj && f.key_eq("url") {
+            let fp = if cur_path.is_empty() { "url" } else { "$cur_path.url" }
+            emit_audit(AuditEntry { path: fp, rule: "SH-14", category: "Attachment URL", original_type: kind_label(f.value.kind()?), action: "removed" })
+            continue
+        }
+        if is_attachment_obj && f.key_eq("title") && f.value.kind()? == .Str {
+            let fp = if cur_path.is_empty() { "title" } else { "$cur_path.title" }
+            emit_audit(AuditEntry { path: fp, rule: "SH-01", category: "Attachment Title", original_type: "string", action: "redacted" })
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str("\"title\":\"[REDACTED]\"")
+            continue
+        }
+        // Any remaining `url` containing query parameters (`?`, e.g., `Bundle.entry.request.url`)
+        if f.key_eq("url") && f.value.kind()? == .Str {
+            let raw_u = f.value.as_str()?
+            if raw_u.contains("?") {
+                let fp = if cur_path.is_empty() { "url" } else { "$cur_path.url" }
+                let cleaned_u = if raw_u.starts_with("http://") || raw_u.starts_with("https://") {
+                    "[REDACTED-URL]"
+                } else {
+                    strip_query_string(raw_u)
+                }
+                emit_audit(AuditEntry { path: fp, rule: "SH-14", category: "URL Query Parameters", original_type: "string", action: "stripped_query_string" })
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_str("\"url\":")
+                std.json.push_str(mut out, cleaned_u)
+                continue
+            }
+        }
+        // Strict-mode narrative HTML (`text.div`): emit valid redacted XHTML to prevent unredacted prose PHI
+        if f.key_eq("div") && f.value.kind()? == .Str && DeidPolicyCap.strict_mode() {
+            let fp = if cur_path.is_empty() { "div" } else { "$cur_path.div" }
+            emit_audit(AuditEntry { path: fp, rule: "SH-01/18", category: "Strict Narrative HTML (text.div)", original_type: "string", action: "redacted_strict_xhtml" })
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str("\"div\":")
+            std.json.push_str(mut out, "<div xmlns=\"http://www.w3.org/1999/xhtml\">[REDACTED]</div>")
+            continue
+        }
+        // Fail-closed Reference.display scrubbing: preserve valid FHIR R4 on display-only References by emitting "[REDACTED]"
+        if f.key_eq("display") && !is_coding_obj {
+            let fp = if cur_path.is_empty() { "display" } else { "$cur_path.display" }
+            if has_ref_or_ident {
+                emit_audit(AuditEntry { path: fp, rule: "SH-01", category: "Reference / Non-Coding Display", original_type: kind_label(f.value.kind()?), action: "removed" })
+            } else {
+                emit_audit(AuditEntry { path: fp, rule: "SH-01", category: "Reference / Non-Coding Display", original_type: kind_label(f.value.kind()?), action: "redacted" })
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_str("\"display\":\"[REDACTED]\"")
+                emitted_redacted_display = true
+            }
+            continue
+        }
+        // Scrub `Reference.reference`:
+        // - Conditional references (`?query`): drop `reference` (and emit `"display":"[REDACTED]"` if no `identifier`) so output stays valid FHIR R4.
+        // - Absolute HTTP(S) URLs: if in Bundle's `fullUrl` set, map to matching per-doc RFC 4122 `urn:uuid:...`; otherwise drop `reference` + ensure valid `"display":"[REDACTED]"`.
+        if f.key_eq("reference") && f.value.kind()? == .Str {
+            let raw_ref = f.value.as_str()?
+            if raw_ref.contains("?") {
+                let fp = if cur_path.is_empty() { "reference" } else { "$cur_path.reference" }
+                emit_audit(AuditEntry { path: fp, rule: "SH-14", category: "Conditional Reference Query", original_type: "string", action: "removed_conditional_reference" })
+                dropped_ref_needs_display = true
+                continue
+            }
+            if raw_ref.starts_with("http://") || raw_ref.starts_with("https://") {
+                let fp = if cur_path.is_empty() { "reference" } else { "$cur_path.reference" }
+                if ctx.bundle_full_urls.contains(raw_ref) {
+                    let urn = map_absolute_url(mut ctx, raw_ref)
+                    if !first { out.push_byte(44u8) }
+                    first = false
+                    out.push_str("\"reference\":")
+                    std.json.push_str(mut out, urn)
+                    emit_audit(AuditEntry { path: fp, rule: "SH-14", category: "Reference URL (Internal Bundle Link)", original_type: "string", action: "mapped_to_urn_uuid" })
+                } else {
+                    emit_audit(AuditEntry { path: fp, rule: "SH-14", category: "External Reference URL", original_type: "string", action: "removed_external_url" })
+                    dropped_ref_needs_display = true
+                }
+                continue
+            }
+        }
+        // Address as Array, Object, or bare Scalar (`address`, `valueAddress`, `*Address` e.g. `locationAddress`)
+        if is_address_key_raw(f) && f_val_kind != .Null && f_val_kind != .Array && f_val_kind != .Object {
+            let key = f.key_str()?
+            let fp = if cur_path.is_empty() { key } else { "$cur_path.$key" }
+            emit_audit(AuditEntry { path: fp, rule: "SH-02", category: "Address (Bare Scalar)", original_type: kind_label(f_val_kind), action: "redacted" })
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_byte(34u8)
+            out.push_bytes(f.key_raw)
+            out.push_str("\":\"[REDACTED]\"")
+            continue
+        }
+        if is_address_key_raw(f) && f.value.kind()? == .Array {
+            let key = f.key_str()?
+            let fp = if cur_path.is_empty() { key.clone() } else { "$cur_path.$key" }
+            let arr_buf = std.bytes.Bytes.with_capacity(64u64)
+            let aiter = f.value
+            let aidx: u64 = 0u64
+            let aemitted: u64 = 0u64
+            loop {
+                let .Some(aelem) = aiter.next_elem()? else { break () }
+                let item_buf = std.bytes.Bytes.with_capacity(64u64)
+                emit_deid_address_item(aelem, "$fp[$aidx]", depth + 1u64, mut ctx, mut item_buf)?
+                if !is_empty_container_bytes(item_buf.view_of()) {
+                    if aemitted > 0u64 { arr_buf.push_byte(44u8) }
+                    arr_buf.push_bytes(item_buf.view_of())
+                    aemitted += 1u64
+                }
+                aidx += 1u64
+            }
+            if aemitted > 0u64 {
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_byte(34u8)
+                out.push_bytes(f.key_raw)
+                out.push_str("\":[")
+                out.push_bytes(arr_buf.view_of())
+                out.push_byte(93u8)
+            }
+            continue
+        }
+        if is_address_key_raw(f) && f.value.kind()? == .Object {
+            let key = f.key_str()?
+            let fp = if cur_path.is_empty() { key.clone() } else { "$cur_path.$key" }
+            let child_buf = std.bytes.Bytes.with_capacity(64u64)
+            emit_deid_address_item(f.value, fp, depth + 1u64, mut ctx, mut child_buf)?
+            if !is_empty_container_bytes(child_buf.view_of()) {
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_byte(34u8)
+                out.push_bytes(f.key_raw)
+                out.push_str("\":")
+                out.push_bytes(child_buf.view_of())
+            }
+            continue
+        }
+        // Fail-closed Identifier detection: `identifier`, `valueIdentifier`, `*Identifier` (Array, Object, OR any JSON scalar e.g. string/number/bool)
+        if is_identifier_key_raw(f) && f_val_kind != .Null && f_val_kind != .Array && f_val_kind != .Object {
+            let key = f.key_str()?
+            let fp = if cur_path.is_empty() { key } else { "$cur_path.$key" }
+            let raw_id = if f_val_kind == .Str { f.value.as_str()? } else { std.text.from_utf8_slice(f.value.raw()?) ?? "" }
+            let salt = DeidPolicyCap.pseudonym_salt()
+            let repl = if salt.is_empty() { "[REDACTED]" } else { pseudonymize_value(salt, raw_id) }
+            let act = if salt.is_empty() { "redacted" } else { "pseudonymized_keyed_sha256" }
+            emit_audit(AuditEntry { path: fp, rule: "SH-08/13", category: "Direct / Device Identifier", original_type: kind_label(f_val_kind), action: act })
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_byte(34u8)
+            out.push_bytes(f.key_raw)
+            out.push_str("\":")
+            std.json.push_str(mut out, repl)
+            continue
+        }
+        if is_identifier_key_raw(f) && f.value.kind()? == .Array {
+            let key = f.key_str()?
+            let fp = if cur_path.is_empty() { key } else { "$cur_path.$key" }
+            let arr_buf = std.bytes.Bytes.with_capacity(64u64)
+            let iiter = f.value
+            let iidx: u64 = 0u64
+            let iemitted: u64 = 0u64
+            loop {
+                let .Some(ielem) = iiter.next_elem()? else { break () }
+                let item_buf = std.bytes.Bytes.with_capacity(64u64)
+                emit_deid_identifier_item(ielem, "$fp[$iidx]", depth + 1u64, mut ctx, mut item_buf)?
+                if !is_empty_container_bytes(item_buf.view_of()) {
+                    if iemitted > 0u64 { arr_buf.push_byte(44u8) }
+                    arr_buf.push_bytes(item_buf.view_of())
+                    iemitted += 1u64
+                }
+                iidx += 1u64
+            }
+            if iemitted > 0u64 {
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_byte(34u8)
+                out.push_bytes(f.key_raw)
+                out.push_str("\":[")
+                out.push_bytes(arr_buf.view_of())
+                out.push_byte(93u8)
+            }
+            continue
+        }
+        if is_identifier_key_raw(f) && f.value.kind()? == .Object {
+            let key = f.key_str()?
+            let fp = if cur_path.is_empty() { key } else { "$cur_path.$key" }
+            let child_buf = std.bytes.Bytes.with_capacity(64u64)
+            emit_deid_identifier_item(f.value, fp, depth + 1u64, mut ctx, mut child_buf)?
+            if !is_empty_container_bytes(child_buf.view_of()) {
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_byte(34u8)
+                out.push_bytes(f.key_raw)
+                out.push_str("\":")
+                out.push_bytes(child_buf.view_of())
+            }
+            continue
+        }
+        // patient-birthTime extension (sub-year birth timestamp)
+        if is_birthtime_ext && (f.key_eq("valueDateTime") || f.key_eq("valueTime") || f.key_eq("valueString")) && f.value.kind()? == .Str {
+            let key = f.key_str()?
+            let fp = if cur_path.is_empty() { key } else { "$cur_path.$key" }
+            let raw_bt = f.value.as_str()?
+            let ref_year = DeidPolicyCap.reference_year()
+            let cap_year = if ref_year > 90u64 { ref_year - 90u64 } else { 1935u64 }
+            let out_bt = if extract_year_u64(raw_bt) is .Some(by) {
+                if by <= cap_year {
+                    ctx.age_90_plus = true
+                    format_year_4(cap_year)
+                } else {
+                    format_year_4(by)
+                }
+            } else {
+                "[REDACTED-TIME]"
+            }
+            emit_audit(AuditEntry { path: fp, rule: "SH-03", category: "Birth Time Extension", original_type: "string", action: "redacted_subyear_birthtime" })
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_byte(34u8)
+            out.push_bytes(f.key_raw)
+            out.push_str("\":")
+            std.json.push_str(mut out, out_bt)
+            continue
+        }
+        if f.key_eq("birthDate") && f.value.kind()? == .Str {
+            let fp = if cur_path.is_empty() { "birthDate" } else { "$cur_path.birthDate" }
+            let raw_bd = f.value.as_str()?
+            let ref_year = DeidPolicyCap.reference_year()
+            let cap_year = if ref_year > 90u64 { ref_year - 90u64 } else { 1935u64 }
+            let out_bd = raw_bd.clone()
+            if extract_year_u64(raw_bd) is .Some(by) {
+                if by <= cap_year {
+                    out_bd = format_year_4(cap_year)
+                    ctx.age_90_plus = true
+                    local_age90 = true
+                    emit_audit(AuditEntry { path: fp, rule: "SH-03-AGE90", category: "Birth Date (Age > 89)", original_type: "string", action: "capped_to_age_90_plus_bucket_$out_bd" })
+                } else {
+                    out_bd = format_year_4(by)
+                    emit_audit(AuditEntry { path: fp, rule: "SH-03", category: "Birth Date", original_type: "string", action: "generalized_to_year_only" })
+                }
+            } else {
+                out_bd = format_year_4(cap_year)
+                emit_audit(AuditEntry { path: fp, rule: "SH-03", category: "Birth Date", original_type: "string", action: "redacted_malformed_date" })
+            }
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str("\"birthDate\":")
+            std.json.push_str(mut out, out_bd)
+            continue
+        }
+        // Extension arrays: filter prohibited extensions (e.g., mothersMaidenName), prune empty array, & append age-90-plus when applicable
+        if f.key_eq("extension") && f.value.kind()? == .Array {
+            let fp = if cur_path.is_empty() { "extension" } else { "$cur_path.extension" }
+            let ext_buf = std.bytes.Bytes.with_capacity(64u64)
+            if emit_deid_extension_array(f.value, fp, is_patient && will_cap_age90, depth + 1u64, mut ctx, mut ext_buf)? {
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_bytes(ext_buf.view_of())
+            }
+            continue
+        }
+        // Optional HL7 FHIR R4 `instant` fields (`timestamp`, `issued`, `lastUpdated`, `lastModified`, `ifModifiedSince`, `*Instant`):
+        // omit cleanly under YearOnly mode (never emit invalid `"YYYY"`), or shift under DateShift mode (omitting if <= cap_year).
+        if is_optional_instant_key_raw(f) && f.value.kind()? == .Str {
+            let key = f.key_str()?
+            let fp = if cur_path.is_empty() { key } else { "$cur_path.$key" }
+            match DeidPolicyCap.date_mode() {
+                .YearOnly => {
+                    emit_audit(AuditEntry { path: fp, rule: "SH-03-INSTANT", category: "FHIR Instant Timestamp", original_type: "string", action: "removed_instant_in_year_only_mode" })
+                    continue
+                }
+                .DateShift { days } => {
+                    let raw_dt = f.value.as_str()?
+                    let ref_year = DeidPolicyCap.reference_year()
+                    let cap_year = if ref_year > 90u64 { ref_year - 90u64 } else { 1935u64 }
+                    let shifted = shift_iso8601_date(raw_dt, days)
+                    let over_cap = (extract_year_u64(raw_dt) is .Some(ry) && ry <= cap_year) || (extract_year_u64(shifted) is .Some(sy) && sy <= cap_year)
+                    if over_cap {
+                        ctx.age_90_plus = true
+                        emit_audit(AuditEntry { path: fp, rule: "SH-03-AGE90", category: "FHIR Instant Timestamp (Age > 89)", original_type: "string", action: "removed_instant_age_90_plus" })
+                        continue
+                    }
+                    emit_audit(AuditEntry { path: fp, rule: "SH-03", category: "FHIR Instant Timestamp", original_type: "string", action: "shifted_days_$days" })
+                    if !first { out.push_byte(44u8) }
+                    first = false
+                    out.push_byte(34u8)
+                    out.push_bytes(f.key_raw)
+                    out.push_str("\":")
+                    std.json.push_str(mut out, shifted)
+                    continue
+                }
+            }
+        }
+        // Known clinical date keys
+        if is_clinical_date_key_raw(f) && f.value.kind()? == .Str {
+            let key = f.key_str()?
+            let fp = if cur_path.is_empty() { key } else { "$cur_path.$key" }
+            let raw_dt = f.value.as_str()?
+            let (cleaned_dt, rule, action) = redact_date_value(raw_dt, mut ctx)
+            emit_audit(AuditEntry { path: fp, rule, category: "Clinical Date", original_type: "string", action })
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_byte(34u8)
+            out.push_bytes(f.key_raw)
+            out.push_str("\":")
+            std.json.push_str(mut out, cleaned_dt)
+            continue
+        }
+        // Map absolute HTTP(S) Bundle.entry.fullUrl to consistent per-document RFC 4122 urn:uuid:...
+        if f.key_eq("fullUrl") && f.value.kind()? == .Str {
+            let raw_u = f.value.as_str()?
+            if raw_u.starts_with("http://") || raw_u.starts_with("https://") {
+                let fp = if cur_path.is_empty() { "fullUrl" } else { "$cur_path.fullUrl" }
+                let urn = map_absolute_url(mut ctx, raw_u)
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_str("\"fullUrl\":")
+                std.json.push_str(mut out, urn)
+                emit_audit(AuditEntry { path: fp, rule: "SH-14", category: "Bundle Entry URL", original_type: "string", action: "mapped_to_urn_uuid" })
+                continue
+            }
+        }
+        // Fail-closed value pass on ALL non-structural string fields:
+        // (1) generalizes any ISO-8601 sub-year date / dateTime regardless of field name,
+        // (2) scans for embedded SSN/email/phone/URL/IPv4 PII.
+        let vk = f.value.kind()?
+        if vk == .Str && !is_structural_string_key_raw(f) {
+            let raw_txt = f.value.as_str()?
+            if is_subyear_iso8601(raw_txt) {
+                let key = f.key_str()?
+                let fp = if cur_path.is_empty() { key } else { "$cur_path.$key" }
+                let (cleaned_dt, rule, action) = redact_date_value(raw_txt, mut ctx)
+                emit_audit(AuditEntry { path: fp, rule, category: "Clinical Date (Auto-Detected)", original_type: "string", action })
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_byte(34u8)
+                out.push_bytes(f.key_raw)
+                out.push_str("\":")
+                std.json.push_str(mut out, cleaned_dt)
+                continue
+            }
+            let red = redact_free_text(raw_txt)
+            let any_hit = red.ssn_count > 0u64 || red.email_count > 0u64 || red.phone_count > 0u64 || red.url_count > 0u64 || red.ip_count > 0u64 || red.date_count > 0u64
+            if any_hit {
+                let key = f.key_str()?
+                let fp = if cur_path.is_empty() { key } else { "$cur_path.$key" }
+                emit_free_text_audits(fp, red)
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_byte(34u8)
+                out.push_bytes(f.key_raw)
+                out.push_str("\":")
+                std.json.push_str(mut out, red.text)
+                continue
+            }
+        }
+
+        if vk == .Object || vk == .Array {
+            let key = f.key_str()?
+            let fp = if cur_path.is_empty() { key } else { "$cur_path.$key" }
+            let child_buf = std.bytes.Bytes.with_capacity(64u64)
+            emit_deid_value(f.value, fp, depth + 1u64, mut ctx, mut child_buf)?
+            if !is_empty_container_bytes(child_buf.view_of()) {
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_byte(34u8)
+                out.push_bytes(f.key_raw)
+                out.push_str("\":")
+                out.push_bytes(child_buf.view_of())
+            }
+        } else {
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_byte(34u8)
+            out.push_bytes(f.key_raw)
+            out.push_str("\":")
+            out.push_bytes(f.value.raw()?)
+        }
+    }
+
+    // Ensure a Reference whose external/conditional `reference` was dropped remains valid FHIR R4
+    if dropped_ref_needs_display && !has_ident && !emitted_redacted_display {
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_str("\"display\":\"[REDACTED]\"")
+    }
+
+    // Attach FHIR R4 extension flagging age > 89 capping on Patient when applicable
+    if is_patient && local_age90 && !has_existing_extension {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"extension\":[{\"url\":\"https://blood-fhir.dev/StructureDefinition/age-90-plus\",\"valueBoolean\":true}]")
+    }
+    out.push_byte(125u8)
+}
+
+/// De-identifies FHIR R4 UTF-8 JSON bytes into `out`, emitting both the cleaned `resource`
+/// and the structured `auditLedger` collected via `AuditCap`.
+/// Enforces `MAX_JSON_DEPTH` (64) and strictly rejects malformed JSON or trailing non-whitespace tokens.
+pub fn deidentify_fhir_bytes_into(bytes: [u8], mut out: std.bytes.Bytes) needs { DeidPolicyCap, AuditCap } {
+    if !check_json_nesting_depth(bytes, MAX_JSON_DEPTH) {
+        out.push_str("{\"error\":\"Maximum JSON nesting depth (64) exceeded\",\"resource\":null,\"redactionCount\":0,\"auditLedger\":[]}")
+        return ()
+    }
+    let res_buf = std.bytes.Bytes.with_capacity(bytes.len() + 128u64)
+    let ctx = DeidContext {
+        age_90_plus: false,
+        depth_exceeded: false,
+        url_map: Map.new<str, str>(),
+        bundle_full_urls: Set.new<str>(),
+        url_seq: 0u64,
+    }
+    let parse_ok = try {
+        let check_cur = std.json.Cursor.new(bytes)
+        check_cur.skip_value()?
+        if !check_cur.at_end() {
+            false
+        } else {
+            let cur = std.json.Cursor.new(bytes)
+            emit_deid_value(cur, "", 0u64, mut ctx, mut res_buf)?
+            true
+        }
+    } catch {
+        std.json.Bad { .. } => false
+    }
+
+    if ctx.depth_exceeded {
+        out.push_str("{\"error\":\"Maximum JSON nesting depth (64) exceeded\",\"resource\":null,\"redactionCount\":0,\"auditLedger\":[]}")
+        return ()
+    }
+    if !parse_ok {
+        out.push_str("{\"error\":\"Malformed JSON input or trailing tokens (RFC 8259 parse error)\",\"resource\":null,\"redactionCount\":0,\"auditLedger\":[]}")
+        return ()
+    }
+
+    let entries = AuditCap.snapshot()
+    out.push_str("{\"resource\":")
+    out.push_bytes(res_buf.view_of())
+    out.push_str(",\"policy\":{\"mode\":")
+    std.json.push_str(mut out, DeidPolicyCap.mode_name())
+    out.push_str(",\"dateMode\":")
+    match DeidPolicyCap.date_mode() {
+        .YearOnly => out.push_str("\"year_only\"")
+        .DateShift { days } => {
+            out.push_str("\"date_shift:")
+            out.push_i64(days)
+            out.push_byte(34u8)
+        }
+    }
+    out.push_str(",\"referenceYear\":")
+    out.push_u64(DeidPolicyCap.reference_year())
+    out.push_str(",\"strictMode\":")
+    if DeidPolicyCap.strict_mode() {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\"keyedPseudonymization\":")
+    if DeidPolicyCap.pseudonym_salt().is_empty() {
+        out.push_str("false")
+    } else {
+        out.push_str("true")
+    }
+    out.push_str("},\"age90PlusRedacted\":")
+    if ctx.age_90_plus {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\"redactionCount\":")
+    out.push_u64(entries.len())
+    out.push_str(",\"auditLedger\":[")
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let e = entries[i]
+        out.push_str("{\"path\":")
+        std.json.push_str(mut out, e.path)
+        out.push_str(",\"rule\":")
+        std.json.push_str(mut out, e.rule)
+        out.push_str(",\"category\":")
+        std.json.push_str(mut out, e.category)
+        out.push_str(",\"originalType\":")
+        std.json.push_str(mut out, e.original_type)
+        out.push_str(",\"action\":")
+        std.json.push_str(mut out, e.action)
+        out.push_byte(125u8)
+        i += 1u64
+    }
+    out.push_str("]}")
+}
