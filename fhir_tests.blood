@@ -1410,6 +1410,130 @@ test "deidentify_age90_cap_on_all_clinical_dates_and_effectiveInstant_omission_a
     assert r_bad.error_count == 1u64
 }
 
+test "deidentify_drops_primitive_extension_siblings_of_pii_fields" {
+    let doc = """
+{
+  "resourceType": "Bundle",
+  "type": "collection",
+  "entry": [
+    {
+      "resource": {
+        "resourceType": "Patient",
+        "id": "p-prim",
+        "birthDate": "1934-05-14",
+        "_birthDate": {"extension": [{"url": "http://example.org/ext/raw-dob", "valueString": "May 14 1934 Exact"}]},
+        "gender": "female"
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Observation",
+        "id": "o-prim",
+        "status": "final",
+        "code": {
+          "coding": [
+            {
+              "system": "http://loinc.org",
+              "code": "4548-4",
+              "display": "Hemoglobin A1c",
+              "_display": {"extension": [{"url": "http://example.org/ext/coding-lang", "valueString": "clinical-coding-kept"}]}
+            }
+          ]
+        },
+        "subject": {
+          "reference": "Patient/p-prim",
+          "display": "Jane Synthetic",
+          "_display": {"extension": [{"url": "http://example.org/ext/ref-disp", "valueString": "Jane Secret Display"}]}
+        },
+        "valueString": "Normal",
+        "_valueString": {"extension": [{"url": "http://example.org/ext/vs", "valueString": "Raw ValueString PHI"}]},
+        "note": [
+          {
+            "authorString": "Dr. Pat",
+            "_authorString": {"extension": [{"url": "http://example.org/ext/auth", "valueString": "Dr. Pat Secret"}]},
+            "text": "Routine note",
+            "_text": {"extension": [{"url": "http://example.org/ext/nt", "valueString": "Raw Note PHI"}]}
+          }
+        ]
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "DiagnosticReport",
+        "id": "dr-prim",
+        "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "24323-8"}]},
+        "conclusion": "Unremarkable",
+        "_conclusion": {"extension": [{"url": "http://example.org/ext/conc", "valueString": "Raw Conclusion PHI"}]}
+      }
+    }
+  ]
+}
+"""
+    let out = deidentify_safe_harbor(doc)
+    assert !out.contains("May 14 1934 Exact")
+    assert !out.contains("Jane Secret Display")
+    assert !out.contains("Raw ValueString PHI")
+    assert !out.contains("Dr. Pat Secret")
+    assert !out.contains("Raw Note PHI")
+    assert !out.contains("Raw Conclusion PHI")
+    assert !out.contains("\"_birthDate\"")
+    assert !out.contains("\"_authorString\"")
+    assert !out.contains("\"_conclusion\"")
+    assert !out.contains("\"_valueString\"")
+    assert !out.contains("\"_text\"")
+    // Clinical Coding._display MUST remain intact
+    assert out.contains("clinical-coding-kept")
+    assert out.contains("Hemoglobin A1c")
+    let cur = std.json.Cursor.new(std.bytes.of_str(out).view_of())
+    let res_raw = cur.field("resource")?.raw()?
+    let val = validate_fhir_resource_bytes(res_raw)
+    assert val.valid
+    assert val.error_count == 0u64
+}
+
+test "validate_loinc_part_code_ucum_warning_and_extension_only_codeable_concept" {
+    // 1. LOINC Part code LP12345-6 accepted; malformed LP-6 rejected
+    let obs_lp = """
+{"resourceType":"Observation","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"LP12345-6","display":"Hemoglobin A1c"}]}}
+"""
+    let r_lp = validate_fhir_resource(obs_lp)
+    assert r_lp.valid
+    assert r_lp.error_count == 0u64
+
+    let obs_lp_bad = """
+{"resourceType":"Observation","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"LP-6"}]}}
+"""
+    let r_lp_bad = validate_fhir_resource(obs_lp_bad)
+    assert !r_lp_bad.valid
+    assert r_lp_bad.error_count == 1u64
+
+    // 2. UCUM Quantity without `code` emits Warning (not Error)
+    let obs_ucum = """
+{"resourceType":"Observation","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"4548-4"}]},"valueQuantity":{"value":6.4,"unit":"%","system":"http://unitsofmeasure.org"}}
+"""
+    let r_ucum = validate_fhir_resource(obs_ucum)
+    assert r_ucum.valid
+    assert r_ucum.error_count == 0u64
+    assert r_ucum.warning_count == 1u64
+
+    // 3. Extension-only CodeableConcept (data-absent-reason) accepted without Error
+    let obs_dar = """
+{"resourceType":"Observation","status":"final","code":{"extension":[{"url":"http://hl7.org/fhir/StructureDefinition/data-absent-reason","valueCode":"unknown"}]}}
+"""
+    let r_dar = validate_fhir_resource(obs_dar)
+    assert r_dar.valid
+    assert r_dar.error_count == 0u64
+
+    // Empty extension array on CodeableConcept still fails
+    let obs_empty_ext = """
+{"resourceType":"Observation","status":"final","code":{"extension":[]}}
+"""
+    let r_empty_ext = validate_fhir_resource(obs_empty_ext)
+    assert !r_empty_ext.valid
+    assert r_empty_ext.error_count == 1u64
+}
+
 test "deidentify_ref_year_2025_caps_age_over_89_to_1935" {
     provide { SafeHarborRefYearPolicy(2025u64), CollectingAuditCap } {
         let out = deidentify_fhir_json(SYNTH_PATIENT_AGE92_LOWPOP)

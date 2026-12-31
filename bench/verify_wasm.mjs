@@ -434,6 +434,45 @@ const valR7BadEffInst = callValidate({
   effectiveInstant: "2026",
 });
 
+// Round-8 WASM probes (primitive-extension PII siblings + LOINC LP part code + UCUM no-code warning + extension-only CodeableConcept)
+const r8ObsPrim = {
+  resourceType: "Observation",
+  id: "o-r8",
+  status: "final",
+  code: {
+    coding: [
+      {
+        system: "http://loinc.org",
+        code: "LP12345-6",
+        display: "Hemoglobin A1c",
+        _display: { extension: [{ url: "http://example.org/ext/lang", valueString: "coding-ext-ok" }] },
+      },
+    ],
+  },
+  subject: {
+    reference: "Patient/p1",
+    _display: { extension: [{ url: "http://example.org/ext/ref", valueString: "Jane Secret PrimExt" }] },
+  },
+  note: [
+    {
+      authorString: "Dr. Pat",
+      _authorString: { extension: [{ url: "http://example.org/ext/auth", valueString: "Dr. Pat PrimExt" }] },
+      text: "Routine",
+    },
+  ],
+  valueQuantity: { value: 6.4, unit: "%", system: "http://unitsofmeasure.org" },
+};
+const deidR8 = callDeidentify(r8ObsPrim, 0, 2027);
+const deidR8Str = JSON.stringify(deidR8.resource);
+const valR8LpUcum = callValidate(r8ObsPrim);
+const valR8ExtOnlyCode = callValidate({
+  resourceType: "Observation",
+  status: "final",
+  code: {
+    extension: [{ url: "http://hl7.org/fhir/StructureDefinition/data-absent-reason", valueCode: "unknown" }],
+  },
+});
+
 const checks = [
   ["valid_patient_passes", valPat.resourceType === "OperationOutcome" && valPat.valid === true && valPat.errorCount === 0],
   ["invalid_document_bundle_catches_4_errors", valBad.valid === false && valBad.errorCount >= 4],
@@ -469,6 +508,8 @@ const checks = [
   ["r6_empty_containers_pruned_and_post_deid_valid", valR6AfterDeid.valid === true && valR6AfterDeid.errorCount === 0 && !deidR6Str.includes("{}") && !deidR6Str.includes("[]") && !("meta" in deidR6.resource.entry[0].resource) && !("extension" in deidR6.resource.entry[0].resource) && !("address" in deidR6.resource.entry[0].resource)],
   ["r7_onsetDateTime_age90_capped_and_flagged", deidR7Cond.resource.onsetDateTime === "1937" && deidR7Cond.age90PlusRedacted === true && deidR7Cond.auditLedger.some((e) => e.rule === "SH-03-AGE90")],
   ["r7_effectiveInstant_omitted_and_strictly_validated", !("effectiveInstant" in deidR7Obs.resource) && valR7ObsAfter.valid === true && valR7BadEffInst.valid === false && valR7BadEffInst.errorCount === 1],
+  ["r8_primitive_ext_siblings_dropped_and_coding_ext_preserved", !deidR8Str.includes("Jane Secret PrimExt") && !deidR8Str.includes("Dr. Pat PrimExt") && !deidR8Str.includes('"_authorString"') && deidR8Str.includes("coding-ext-ok")],
+  ["r8_loinc_part_code_ucum_warning_and_ext_only_codeable_concept", valR8LpUcum.valid === true && valR8LpUcum.errorCount === 0 && valR8LpUcum.warningCount === 1 && valR8ExtOnlyCode.valid === true && valR8ExtOnlyCode.errorCount === 0],
 ];
 
 const failed = checks.filter(([, ok]) => !ok).map(([name]) => name);
