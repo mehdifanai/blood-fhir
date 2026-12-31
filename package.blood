@@ -1,6 +1,6 @@
 Package {
     name: "blood_fhir"
-    version: "0.9.0"
+    version: "0.9.1"
     caps: []
     ffi: Ffi { symbols: ["fhir_validate", "fhir_deidentify"] }
     test_deps: [Dep { name: "verify", source: .Blood }]

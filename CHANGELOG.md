@@ -2,6 +2,14 @@
 
 All notable changes to `blood-fhir` are documented in this file.
 
+## [0.9.1] - 2026-12-31
+
+### Changed
+- Removed committed `docs/blood_fhir.wasm` binary from Git tracking and ignored `.blood-db/` and `*.wasm` so the repository stays pure-source (clearing the `NATIVE_BINARY_COMMITTED` scanner finding).
+- Built and verified `blood_fhir.wasm` fresh from source in GitHub Pages (`pages.yml`), CI (`ci.yml`, Linux `wasm32` build + benchmark), and Releases (`release.yml`).
+- Unified `release.yml` onto the two-job SHA-pinned matrix publishing `blood-fhir-cli-linux-x64`, `blood-fhir-cli-macos-arm64`, `blood_fhir.wasm`, and per-platform `SHA256SUMS-*.txt` checksums.
+- Updated `README.md` WASM badge link and build instructions to reference the live playground and freshly built `blood_fhir.wasm`.
+
 ## [0.9.0] - 2026-12-31
 
 ### Added

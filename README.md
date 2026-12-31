@@ -11,18 +11,18 @@ A pure-[Blood](https://blood-lang.org) (`v0.0.28`) zero-capability (`caps: []`) 
 [Live Playground](https://mehdifanai.github.io/blood-fhir/) · [Benchmarks](#benchmarks) · [Effect Architecture](docs/ARCHITECTURE.md) · [Quick Start](#quick-start) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 <p>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.9.0-c81634" alt="Release v0.9.0" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.9.1-c81634" alt="Release v0.9.1" /></a>
   <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/Blood-0.0.28-c81634" alt="Blood 0.0.28" /></a>
   <a href="https://github.com/mehdifanai/blood-fhir/actions/workflows/ci.yml"><img src="https://github.com/mehdifanai/blood-fhir/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
   <a href="https://github.com/mehdifanai/blood-fhir/actions/workflows/blood-scan.yml"><img src="https://github.com/mehdifanai/blood-fhir/actions/workflows/blood-scan.yml/badge.svg?branch=main" alt="Blood Scan" /></a>
-  <a href="docs/blood_fhir.wasm"><img src="https://img.shields.io/badge/WASM-0_host_imports-141312?labelColor=c81634" alt="Zero-import WASM" /></a>
+  <a href="https://mehdifanai.github.io/blood-fhir/"><img src="https://img.shields.io/badge/WASM-0_host_imports-141312?labelColor=c81634" alt="Zero-import WASM" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-141312" alt="MIT License" /></a>
 </p>
 
 </div>
 
 > [!NOTE]
-> Pre-1.0 (`v0.9.0`) on Blood `v0.0.28`. All fixtures, tests, benchmarks, and playground presets use **100% synthetic data**. Automated Safe Harbor software is a technical safeguard, not a substitute for institutional HIPAA legal review or expert determination under 45 CFR &sect;164.514(b)(1).
+> Pre-1.0 (`v0.9.1`) on Blood `v0.0.28`. All fixtures, tests, benchmarks, and playground presets use **100% synthetic data**. Automated Safe Harbor software is a technical safeguard, not a substitute for institutional HIPAA legal review or expert determination under 45 CFR &sect;164.514(b)(1).
 
 ---
 
@@ -33,7 +33,7 @@ Clinical de-identification pipelines handle the highest-sensitivity payloads in 
 `blood-fhir` enforces that boundary **at compile time**:
 
 - **Zero host capabilities on core (`caps: []`):** `package.blood` grants `blood_fhir` zero host capabilities — the Blood compiler refuses any call to `std.sys.Fs`, `std.sys.Net`, `std.sys.Process`, `std.sys.Env`, `std.sys.Clock`, or `std.sys.Stdio`.
-- **Zero-import WebAssembly (`docs/blood_fhir.wasm`):** Compiled with `--opt z --lto full --target wasm32-unknown-unknown --emit cdylib`, producing a `110.6 KiB` Brotli (`113,213 B`; `139.6 KiB` Gzip / `142,998 B`; `335.1 KiB` raw / `343,111 B`) module with **`0` host imports** and two C-ABI exports: `fhir_validate` and `fhir_deidentify`.
+- **Zero-import WebAssembly (`blood_fhir.wasm`, built fresh in CI/Pages and published on Releases):** Compiled with `--opt z --lto full --target wasm32-unknown-unknown --emit cdylib`, producing a `110.6 KiB` Brotli (`113,213 B`; `139.6 KiB` Gzip / `142,998 B`; `335.1 KiB` raw / `343,111 B`) module with **`0` host imports** and two C-ABI exports: `fhir_validate` and `fhir_deidentify`.
 - **Secret-free default &amp; algebraic effect policies:** `service DeidPolicyCap` and `service AuditCap` let callers swap strict Safe Harbor (`SafeHarborStrictPolicy`, `SafeHarborRefYearPolicy`), opt-in keyed pseudonymization (`KeyedSafeHarborPolicy` with a caller-managed secret key — zero hardcoded public salt), research year-only (`ResearchYearOnlyPolicy`), calendar date shifting (`DateShiftPolicy`), and audit ledgers (`CollectingAuditCap` vs `NoopAuditCap`) without host I/O or global mutable state.
 
 <p align="center">
@@ -54,7 +54,7 @@ Clinical de-identification pipelines handle the highest-sensitivity payloads in 
 - Returns a structured **`OperationOutcome`-style JSON report** containing standard `resourceType: "OperationOutcome"` and `issue[]` (`severity`, `code`, FHIRPath `expression`, `diagnostics`) alongside convenience summary fields (`valid`, `resourceTypeChecked`, `errorCount`, `warningCount`).
 
 ### 2. HIPAA Safe Harbor De-Identification Engine (`deidentify_fhir_json`, `fhir_deidentify`)
-- **Scope (`v0.9.0`):** `v0.9.0` validates the 6 core clinical HL7 FHIR R4 resource types (`Patient`, `Observation`, `Condition`, `MedicationRequest`, `DiagnosticReport`, `Bundle`) and applies fail-closed Safe Harbor &sect;164.514(b)(2) scrubbing across structured clinical resources without emitting empty `{}`/`[]` containers or year-only Bundle/core `instant` fields. Non-core R4 resource types (such as `Appointment`, `Provenance`, or `AuditEvent`) are scrubbed best-effort by the structural fail-closed pass until full resource-specific coverage in `v1.0`.
+- **Scope (`v0.9.1`):** `v0.9.1` validates the 6 core clinical HL7 FHIR R4 resource types (`Patient`, `Observation`, `Condition`, `MedicationRequest`, `DiagnosticReport`, `Bundle`) and applies fail-closed Safe Harbor &sect;164.514(b)(2) scrubbing across structured clinical resources without emitting empty `{}`/`[]` containers or year-only Bundle/core `instant` fields. Non-core R4 resource types (such as `Appointment`, `Provenance`, or `AuditEvent`) are scrubbed best-effort by the structural fail-closed pass until full resource-specific coverage in `v1.0`.
 - **Structural Fail-Closed Direct Identifier Scrubbing (`contained[]`, `Organization.contact[]`, `Bundle.link[]`, `Bundle.entry.request`):** Detects `resourceType` on every JSON object (`Patient`, `Person`, `RelatedPerson`, `Practitioner`), removing `name`, `authorString`, `telecom`, `photo`, `contact`, `signature` blocks, `patient-mothersMaidenName` extensions, `valueHumanName`/`valueContactPoint` extensions, and `.display` on **all** non-`Coding` objects (redacting display-only References to `"[REDACTED]"` so they remain valid FHIR R4 while preserving clinical `Coding.display`). Strips `?query` parameters on `url` (`Bundle.entry.request.url`), redacts `ifNoneExist` and `Bundle.link[].url`, maps internal Bundle `fullUrl` + matching `Reference.reference` HTTP(S) URLs to consistent per-document RFC 4122 v4 `urn:uuid:...` identifiers, and drops external absolute HTTP(S) or conditional (`?query`) `Reference.reference` values (emitting `"display": "[REDACTED]"` when no `identifier` remains so de-identified Bundles stay valid FHIR R4). Note: secret-free per-document UUIDs are scoped to a single document; do not merge de-identified outputs across runs without supplying a caller-managed secret via `BLOOD_FHIR_SALT_KEY` / `--salt-key` / `KeyedSafeHarborPolicy`.
 - **Geographic Subdivisions &amp; Coordinates (`SH-02`):** Handles `address`, `valueAddress`, and any `*Address` field (e.g., `Claim.accident.locationAddress`) in array, object, or bare-scalar form; strips `line`, `city`, `district`, `text`, `period`, `address.extension` (including `geolocation` latitude/longitude), `_`-prefixed address primitive extensions (`_line`, `_city`, `_postalCode`), and `Location.position`; preserves `state`/`country`; truncates `postalCode` to 3 digits AND maps all **17 official HHS `< 20,000`-population 3-digit ZIP prefixes** (`036, 059, 063, 102, 203, 556, 692, 790, 821, 823, 830, 831, 878, 879, 884, 890, 893`) to `"000"`.
 - **Fail-Closed Secret-Free Identifier &amp; Device Redaction (`SH-07` / `SH-08` / `SH-09` / `SH-13` / `SH-16`):** Type-agnostically scrubs `identifier`, `valueIdentifier`, `*Identifier` (`accessionIdentifier`, `masterIdentifier`, `distinctIdentifier`, `deviceIdentifier`), `Coverage.subscriberId`, `Device.serialNumber`, `udiCarrier` (`carrierHRF`/`carrierAIDC`), and `signature` blocks across objects, arrays, and scalars (strings, numbers, booleans), dropping `_`-prefixed identifier primitive extensions like `_value` and recursively scrubbing `identifier[].period`. Defaults to literal `"[REDACTED]"` with **zero hardcoded public salt**; deterministic SHA-256 pseudonymization (`PSEUDO-<16hex>`) activates only when a caller explicitly supplies a managed secret key (`KeyedSafeHarborPolicy`, CLI `BLOOD_FHIR_SALT_KEY` env var, or `--salt-key`). Logical resource `id` fields are retained to preserve intra-Bundle relative references (`Patient/<id>`); pipelines with identifying logical IDs should remap them upstream.
@@ -121,8 +121,8 @@ BLOOD_FHIR_SALT_KEY="$CALLER_SECRET" ./fhir_cli deidentify --ref-year 2027 bench
 ### Zero-Import WebAssembly Build
 
 ```bash
-blood build blood_fhir --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o docs/blood_fhir.wasm
-node bench/verify_wasm.mjs docs/blood_fhir.wasm
+blood build blood_fhir --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o blood_fhir.wasm
+node bench/verify_wasm.mjs blood_fhir.wasm
 ```
 
 ---

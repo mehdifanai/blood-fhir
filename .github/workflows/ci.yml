@@ -62,12 +62,7 @@ jobs:
           set -euo pipefail
           blood build blood_fhir --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o "$RUNNER_TEMP/blood_fhir.wasm"
           node bench/verify_wasm.mjs "$RUNNER_TEMP/blood_fhir.wasm"
-      - name: Verify committed zero-import WASM module
-        shell: bash
-        run: |
-          set -euo pipefail
-          node bench/verify_wasm.mjs docs/blood_fhir.wasm
-          node bench/bench_wasm.mjs docs/blood_fhir.wasm bench/fixtures/synthetic_bundle.json 2000
+          node bench/bench_wasm.mjs "$RUNNER_TEMP/blood_fhir.wasm" bench/fixtures/synthetic_bundle.json 2000
       - name: Run peer sanity benchmarks (Node.js + Python)
         shell: bash
         run: |

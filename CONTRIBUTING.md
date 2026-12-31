@@ -9,15 +9,15 @@ All tests, examples, benchmarks, issues, and pull requests **must use 100% synth
 ## Core Invariants
 
 1. **Zero host capabilities on core (`package.blood`):** `caps: []` must remain empty on `blood_fhir`. Any CLI/filesystem/stdio wrapper belongs in `examples/` as a separate workspace member (`examples/package.blood`).
-2. **Zero-import WebAssembly:** `docs/blood_fhir.wasm` must export `fhir_validate` and `fhir_deidentify` with `0` host imports.
+2. **Zero-import WebAssembly:** `blood_fhir.wasm` (built fresh in CI/Pages and published on Releases) must export `fhir_validate` and `fhir_deidentify` with `0` host imports.
 3. **Zero lint findings & green tests:** Before opening a PR, run:
 
 ```bash
 blood check --all-errors
 blood lint
 blood test
-blood build blood_fhir --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o docs/blood_fhir.wasm
-node bench/verify_wasm.mjs docs/blood_fhir.wasm
+blood build blood_fhir --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o blood_fhir.wasm
+node bench/verify_wasm.mjs blood_fhir.wasm
 ```
 
 ## Pull Request Workflow
