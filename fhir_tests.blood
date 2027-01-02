@@ -1531,7 +1531,136 @@ test "validate_loinc_part_code_ucum_warning_and_extension_only_codeable_concept"
 """
     let r_empty_ext = validate_fhir_resource(obs_empty_ext)
     assert !r_empty_ext.valid
-    assert r_empty_ext.error_count == 1u64
+    assert r_empty_ext.error_count == 2u64
+}
+
+test "validate_codeable_concept_rejects_malformed_extension_entries" {
+    // Each case must emit an indexed extension error, not merely a missing-code error.
+    let entries: Vec<str> = [
+        "null", "42", "true", "\"not-an-object\"", "[]", "{}",
+        "{\"valueCode\":\"unknown\"}",
+        "{\"url\":42,\"valueCode\":\"unknown\"}",
+        "{\"url\":\"\",\"valueCode\":\"unknown\"}",
+        "{\"url\":\" \",\"valueCode\":\"unknown\"}",
+        "{\"url\":\"relative\",\"valueCode\":\"unknown\"}",
+        "{\"url\":\"https://example.org/ext\"}",
+        "{\"url\":\"https://example.org/ext\",\"valueCode\":null}",
+        "{\"url\":\"https://example.org/ext\",\"valueCode\":\"\"}",
+        "{\"url\":\"https://example.org/ext\",\"valueBoolean\":\"false\"}",
+        "{\"url\":\"https://example.org/ext\",\"valueQuantity\":{}}",
+        "{\"url\":\"https://example.org/ext\",\"valueQuantity\":{\"id\":\"only-id\"}}",
+        "{\"url\":\"https://example.org/ext\",\"valueBogus\":\"x\"}",
+        "{\"url\":\"https://example.org/ext\",\"valueCode\":\"unknown\",\"valueString\":\"x\"}",
+        "{\"url\":\"https://example.org/ext\",\"extension\":[]}",
+        "{\"url\":\"https://example.org/ext\",\"extension\":[null]}",
+        "{\"url\":\"https://example.org/ext\",\"extension\":[{\"url\":\"part\",\"valueInteger\":0}],\"valueBoolean\":false}",
+        "{\"url\":\"https://example.org/ext\",\"_valueCode\":{\"id\":\"only-id\"}}",
+        "{\"url\":\"urn:uuid:00000000-0000-4000-8000-000000000000\",\"valueBoolean\":false}",
+        "{\"url\":\"https://example.org/ext\",\"valueQuantity\":{\"extension\":[null]}}",
+        "{\"url\":\"https://example.org/ext\",\"valueQuantity\":{\"value\":\"\"}}",
+        "{\"url\":\"https://example.org/ext\",\"extension\":{}}",
+        "{\"url\":\"https://example.org/ext\",\"valueString\":\"x\",\"_valueCode\":{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueBoolean\":false}]}}",
+        "{\"url\":\"https://example.org/ext\",\"valueQuantity\":{\"value\":1},\"_valueQuantity\":{\"id\":\"meta\"}}",
+        "{\"url\":\"https://example.org/ext\",\"valueString\":\"x\",\"_valueString\":{}}",
+        "{\"url\":\"https://example.org/ext\",\"extension\":[{\"url\":\"part\",\"valueBoolean\":false},null]}",
+    ]
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry = entries[i]
+        let obs = """
+{"resourceType":"Observation","status":"final","code":{"extension":[$entry]}}
+"""
+        let r = validate_fhir_resource(obs)
+        assert !r.valid
+        let indexed_error: bool = false
+        let missing_content: bool = false
+        let j: u64 = 0u64
+        while j < r.issues.len() {
+            let issue = r.issues[j]
+            if issue.severity == .Error && issue.expression.starts_with("Observation.code.extension[0]") {
+                indexed_error = true
+            }
+            if issue.code == "required" && issue.expression == "Observation.code.coding" {
+                missing_content = true
+            }
+            j += 1u64
+        }
+        assert indexed_error
+        assert missing_content
+        i += 1u64
+    }
+    assert i == 31u64
+}
+
+test "validate_codeable_concept_accepts_structural_extensions" {
+    let concepts: Vec<str> = [
+        "{\"extension\":[{\"url\":\"http://hl7.org/fhir/StructureDefinition/data-absent-reason\",\"valueCode\":\"unknown\"}]}",
+        "{\"extension\":[{\"valueBoolean\":false,\"url\":\"https://example.org/ext\"}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueInteger\":0}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueQuantity\":{\"value\":0}}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"extension\":[{\"url\":\"part\",\"valueString\":\"x\"}]}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"_valueCode\":{\"extension\":[{\"url\":\"http://hl7.org/fhir/StructureDefinition/data-absent-reason\",\"valueCode\":\"unknown\"}]}}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"_valueString\":{\"id\":\"meta\"},\"valueString\":\"x\"}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/one\",\"valueString\":\"x\"},{\"url\":\"https://example.org/two\",\"valueBoolean\":false}]}",
+        "{\"text\":\"uncoded concept\"}",
+        "{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"4548-4\"}]}",
+    ]
+    let i: u64 = 0u64
+    while i < concepts.len() {
+        let concept = concepts[i]
+        let obs = """
+{"resourceType":"Observation","status":"final","code":$concept}
+"""
+        let r = validate_fhir_resource(obs)
+        assert r.valid
+        assert r.error_count == 0u64
+        i += 1u64
+    }
+    assert i == 10u64
+}
+
+test "validate_codeable_concept_checks_all_extensions_even_with_other_content" {
+    let concepts: Vec<str> = [
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueBoolean\":false},null]}",
+        "{\"extension\":[null,{\"url\":\"https://example.org/ext\",\"valueBoolean\":false}]}",
+        "{\"text\":\"present\",\"extension\":[{}]}",
+        "{\"coding\":[{\"system\":\"http://loinc.org\",\"code\":\"4548-4\"}],\"extension\":[null]}",
+        "{\"text\":\"present\",\"extension\":[]}",
+        "{\"text\":\"present\",\"extension\":{}}",
+    ]
+    let i: u64 = 0u64
+    while i < concepts.len() {
+        let concept = concepts[i]
+        let obs = """
+{"resourceType":"Observation","status":"final","code":$concept}
+"""
+        let r = validate_fhir_resource(obs)
+        assert !r.valid
+        let found: bool = false
+        let j: u64 = 0u64
+        while j < r.issues.len() {
+            let issue = r.issues[j]
+            assert issue.expression != "Observation.code.coding"
+            if issue.severity == .Error && issue.expression.starts_with("Observation.code.extension") {
+                found = true
+                if i == 0u64 {
+                    assert issue.expression == "Observation.code.extension[1]"
+                }
+            }
+            j += 1u64
+        }
+        assert found
+        i += 1u64
+    }
+    assert i == 6u64
+}
+
+test "validate_codeable_concept_extension_errors_keep_bundle_paths" {
+    let json = validate_fhir_json("""
+{"resourceType":"Bundle","type":"collection","entry":[{"resource":{"resourceType":"Observation","status":"final","code":{"extension":[{"url":"https://example.org/ext","extension":[{"url":"good","valueBoolean":false},null]}]}}}]}
+""")
+    assert json.contains("\"valid\":false")
+    assert json.contains("Bundle.entry[0].resource.code.extension[0].extension[1]")
 }
 
 test "deidentify_ref_year_2025_caps_age_over_89_to_1935" {

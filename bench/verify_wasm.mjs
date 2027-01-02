@@ -473,6 +473,19 @@ const valR8ExtOnlyCode = callValidate({
   },
 });
 
+// Regression for PR #3: check every extension entry, not just array presence.
+const extensionConcept = (code) => callValidate({ resourceType: "Observation", status: "final", code });
+const extensionErrorAt = (result, expression) =>
+  !result.valid && result.issue.some((i) => i.severity === "error" && i.expression.includes(expression));
+const extensionUrl = "https://example.org/ext";
+const validExtension = { url: extensionUrl, valueBoolean: false };
+const valExtNull = extensionConcept({ extension: [null] });
+const valExtEmptyObject = extensionConcept({ extension: [{}] });
+const valExtBadSibling = extensionConcept({ extension: [validExtension, null] });
+const valExtWithText = extensionConcept({ text: "present", extension: [42] });
+const valExtNested = extensionConcept({ extension: [{ url: extensionUrl, extension: [{ url: "part", valueInteger: 0 }] }] });
+const valExtBoth = extensionConcept({ extension: [{ ...validExtension, extension: [{ url: "part", valueInteger: 0 }] }] });
+
 const checks = [
   ["valid_patient_passes", valPat.resourceType === "OperationOutcome" && valPat.valid === true && valPat.errorCount === 0],
   ["invalid_document_bundle_catches_4_errors", valBad.valid === false && valBad.errorCount >= 4],
@@ -510,6 +523,10 @@ const checks = [
   ["r7_effectiveInstant_omitted_and_strictly_validated", !("effectiveInstant" in deidR7Obs.resource) && valR7ObsAfter.valid === true && valR7BadEffInst.valid === false && valR7BadEffInst.errorCount === 1],
   ["r8_primitive_ext_siblings_dropped_and_coding_ext_preserved", !deidR8Str.includes("Jane Secret PrimExt") && !deidR8Str.includes("Dr. Pat PrimExt") && !deidR8Str.includes('"_authorString"') && deidR8Str.includes("coding-ext-ok")],
   ["r8_loinc_part_code_ucum_warning_and_ext_only_codeable_concept", valR8LpUcum.valid === true && valR8LpUcum.errorCount === 0 && valR8LpUcum.warningCount === 1 && valR8ExtOnlyCode.valid === true && valR8ExtOnlyCode.errorCount === 0],
+  ["extension_rejects_null_and_empty_object", extensionErrorAt(valExtNull, "Observation.code.extension[0]") && extensionErrorAt(valExtEmptyObject, "Observation.code.extension[0].url")],
+  ["extension_validates_all_siblings_and_text_concepts", extensionErrorAt(valExtBadSibling, "Observation.code.extension[1]") && extensionErrorAt(valExtWithText, "Observation.code.extension[0]")],
+  ["extension_accepts_nested_relative_url_and_zero", valExtNested.valid === true && valExtNested.errorCount === 0],
+  ["extension_rejects_value_and_children_ext1", extensionErrorAt(valExtBoth, "Observation.code.extension[0]") && valExtBoth.issue.some((i) => i.code === "invariant")],
 ];
 
 const failed = checks.filter(([, ok]) => !ok).map(([name]) => name);
