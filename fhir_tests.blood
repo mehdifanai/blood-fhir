@@ -1663,6 +1663,104 @@ test "validate_codeable_concept_extension_errors_keep_bundle_paths" {
     assert json.contains("Bundle.entry[0].resource.code.extension[0].extension[1]")
 }
 
+test "validate_extension_id_and_complex_value_edge_cases" {
+    // Positive controls: valid Extension.id, primitive metadata with sibling value, and aligned null + extension metadata
+    let good_cases: Vec<str> = [
+        "{\"extension\":[{\"id\":\"ext-1\",\"url\":\"https://example.org/ext\",\"valueString\":\"ok\"}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueQuantity\":{\"value\":0,\"_value\":{\"id\":\"meta\"}}}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueHumanName\":{\"given\":[null],\"_given\":[{\"extension\":[{\"url\":\"http://example.org/ext\",\"valueCode\":\"UNK\"}]}]}}]}",
+    ]
+    let gi: u64 = 0u64
+    while gi < good_cases.len() {
+        let concept = good_cases[gi]
+        let obs = """
+{"resourceType":"Observation","status":"final","code":$concept}
+"""
+        let r = validate_fhir_resource(obs)
+        assert r.valid
+        assert r.error_count == 0u64
+        gi += 1u64
+    }
+    assert gi == 3u64
+
+    // Contentless child containers must NOT satisfy an extension-only concept's content gate
+    let contentless: Vec<str> = [
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueHumanName\":{\"given\":[null]}}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueHumanName\":{\"given\":[null],\"_given\":[{\"id\":\"meta\"}]}}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueQuantity\":{\"_value\":{\"id\":\"meta\"}}}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueHumanName\":{\"given\":[null],\"_given\":[null]}}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueCodeableConcept\":{\"coding\":[{\"id\":\"only\"}]}}]}",
+    ]
+    let ci: u64 = 0u64
+    while ci < contentless.len() {
+        let concept = contentless[ci]
+        let obs = """
+{"resourceType":"Observation","status":"final","code":$concept}
+"""
+        let r = validate_fhir_resource(obs)
+        assert !r.valid
+        assert r.error_count >= 1u64
+        ci += 1u64
+    }
+    assert ci == 5u64
+
+    // Nonempty complex value must NOT hide malformed sibling fields (null, "", [], or empty _meta)
+    let bad_siblings: Vec<str> = [
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueQuantity\":{\"value\":0,\"unit\":null}}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueQuantity\":{\"value\":0,\"unit\":\"\"}}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueQuantity\":{\"value\":0,\"_unit\":{}}}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueQuantity\":{\"value\":0,\"_unit\":{\"id\":\"m\",\"extra\":null,\"empty\":\"\"}}}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueQuantity\":{\"value\":0,\"_unit\":{\"id\":\"meta\"}}}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueQuantity\":{\"value\":0,\"_value\":{\"id\":\"a\",\"id\":\"b\"}}}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueHumanName\":{\"given\":[\"Alice\",null],\"_given\":[{\"id\":\"g0\"}]}}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueHumanName\":{\"given\":[\"Alice\",null],\"_given\":[{\"id\":\"g0\"},null]}}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueHumanName\":{\"given\":[\"Alice\",null],\"_given\":[{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueCode\":\"UNK\"}]},{\"id\":\"only-id\"}]}}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueCodeableConcept\":{\"coding\":[null,{\"system\":\"http://loinc.org\",\"code\":\"4548-4\"}],\"_coding\":[{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueBoolean\":false}]},null]}}]}",
+        "{\"extension\":[{\"url\":\"https://example.org/ext\",\"valueCodeableConcept\":{\"text\":\"ok\",\"coding\":[]}}]}",
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_siblings.len() {
+        let concept = bad_siblings[bi]
+        let obs = """
+{"resourceType":"Observation","status":"final","code":$concept}
+"""
+        let r = validate_fhir_resource(obs)
+        assert !r.valid
+        assert r.error_count >= 1u64
+        bi += 1u64
+    }
+    assert bi == 11u64
+
+    // Extension.id must be a non-empty JSON string and not duplicated
+    let bad_ids: Vec<str> = [
+        "{\"extension\":[{\"id\":42,\"url\":\"https://example.org/ext\",\"valueString\":\"ok\"}]}",
+        "{\"extension\":[{\"id\":null,\"url\":\"https://example.org/ext\",\"valueString\":\"ok\"}]}",
+        "{\"extension\":[{\"id\":{},\"url\":\"https://example.org/ext\",\"valueString\":\"ok\"}]}",
+        "{\"extension\":[{\"id\":\"\",\"url\":\"https://example.org/ext\",\"valueString\":\"ok\"}]}",
+        "{\"extension\":[{\"id\":\"a\",\"id\":\"b\",\"url\":\"https://example.org/ext\",\"valueString\":\"ok\"}]}",
+    ]
+    let ii: u64 = 0u64
+    while ii < bad_ids.len() {
+        let concept = bad_ids[ii]
+        let obs = """
+{"resourceType":"Observation","status":"final","code":$concept}
+"""
+        let r = validate_fhir_resource(obs)
+        assert !r.valid
+        let id_err = false
+        let j: u64 = 0u64
+        while j < r.issues.len() {
+            if r.issues[j].severity == .Error && r.issues[j].code == "structure" && r.issues[j].expression == "Observation.code.extension[0].id" {
+                id_err = true
+            }
+            j += 1u64
+        }
+        assert id_err
+        ii += 1u64
+    }
+    assert ii == 5u64
+}
+
 test "deidentify_ref_year_2025_caps_age_over_89_to_1935" {
     provide { SafeHarborRefYearPolicy(2025u64), CollectingAuditCap } {
         let out = deidentify_fhir_json(SYNTH_PATIENT_AGE92_LOWPOP)

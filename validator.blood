@@ -349,6 +349,310 @@ priv fn extension_value_kind(key: str) -> Option<std.json.Kind> {
     }
 }
 
+// Returns metadata state: 0 = invalid/empty, 1 = valid id-only, 2 = valid with extension.
+priv fn validate_extension_value_metadata_state(
+    c: std.json.Cursor,
+    path: str,
+    mut issues: Vec<ValidationIssue>,
+) -> u8 fails { std.json.Bad } {
+    if c.kind()? != .Object {
+        push_issue(mut issues, .Error, "structure", path, "Expected primitive value metadata object")
+        return 0u8
+    }
+    let seen_id: bool = false
+    let seen_ext_key: bool = false
+    let has_id: bool = false
+    let has_extension: bool = false
+    let iter = c
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if f.key_eq("id") {
+            if seen_id {
+                push_issue(mut issues, .Error, "structure", "$path.id", "Duplicate primitive metadata id")
+            }
+            seen_id = true
+            if f.value.kind()? == .Str && !f.value.as_str()?.is_empty() {
+                has_id = true
+            } else {
+                push_issue(mut issues, .Error, "structure", "$path.id", "Expected non-empty primitive id")
+            }
+        } else if f.key_eq("extension") {
+            if seen_ext_key {
+                push_issue(mut issues, .Error, "structure", "$path.extension", "Duplicate primitive metadata extension")
+            }
+            seen_ext_key = true
+            if validate_extension_array(f.value, "$path.extension", false, mut issues)? {
+                has_extension = true
+            }
+        } else {
+            let ukey = f.key_str()?
+            push_issue(mut issues, .Error, "structure", "$path.$ukey", "Unexpected property '$ukey' in FHIR R4 primitive metadata")
+        }
+    }
+    if !has_id && !has_extension {
+        push_issue(mut issues, .Error, "required", path, "Primitive value metadata must have id or extension")
+        return 0u8
+    }
+    if has_extension { 2u8 } else { 1u8 }
+}
+
+// Validate a complex R4 datatype object inside Extension.value[x]: check every
+// immediate/nested JSON property for forbidden null, empty string, empty array,
+// contentless object/metadata values, and exact primitive-array / _field pairing.
+priv fn validate_complex_extension_object(
+    c: std.json.Cursor,
+    path: str,
+    emit_empty_err: bool,
+    mut issues: Vec<ValidationIssue>,
+) -> bool fails { std.json.Bad } {
+    if c.kind()? != .Object {
+        push_issue(mut issues, .Error, "structure", path, "Expected R4 complex element object")
+        return false
+    }
+    let has_content: bool = false
+    let seen_id: bool = false
+    let seen_ext: bool = false
+    let seen_mod_ext: bool = false
+    let val_scalars = Set.new<str>()
+    let meta_id_only_scalars: Vec<str> = []
+    let val_array_keys: Vec<str> = []
+    let val_array_states: Vec<Vec<u8>> = []
+    let meta_array_keys: Vec<str> = []
+    let meta_array_states: Vec<Vec<u8>> = []
+    let iter = c
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if f.key_eq("id") {
+            if seen_id {
+                push_issue(mut issues, .Error, "structure", "$path.id", "Duplicate Element.id")
+            }
+            seen_id = true
+            if f.value.kind()? != .Str || f.value.as_str()?.is_empty() {
+                push_issue(mut issues, .Error, "structure", "$path.id", "Expected non-empty Element.id string")
+            }
+        } else if f.key_eq("extension") {
+            if seen_ext {
+                push_issue(mut issues, .Error, "structure", "$path.extension", "Duplicate Element.extension")
+            }
+            seen_ext = true
+            if validate_extension_array(f.value, "$path.extension", false, mut issues)? {
+                has_content = true
+            }
+        } else if f.key_eq("modifierExtension") {
+            if seen_mod_ext {
+                push_issue(mut issues, .Error, "structure", "$path.modifierExtension", "Duplicate Element.modifierExtension")
+            }
+            seen_mod_ext = true
+            if validate_extension_array(f.value, "$path.modifierExtension", false, mut issues)? {
+                has_content = true
+            }
+        } else {
+            let key = f.key_str()?
+            if key.len() > 1u64 && key.starts_with("_") {
+                let base_key = key[1u64..key.len()].clone()
+                let mkind = f.value.kind()?
+                if mkind == .Object {
+                    let st = validate_extension_value_metadata_state(f.value, "$path.$key", mut issues)?
+                    if st == 2u8 {
+                        has_content = true
+                    } else if st == 1u8 {
+                        meta_id_only_scalars.push(base_key)
+                    }
+                } else if mkind == .Array {
+                    let states: Vec<u8> = []
+                    let miter = f.value
+                    let midx: u64 = 0u64
+                    let obj_count: u64 = 0u64
+                    loop {
+                        let .Some(melem) = miter.next_elem()? else { break () }
+                        let ekind = melem.kind()?
+                        if ekind == .Null {
+                            states.push(0u8)
+                        } else if ekind == .Object {
+                            obj_count += 1u64
+                            let st = validate_extension_value_metadata_state(melem, "$path.$key[$midx]", mut issues)?
+                            if st == 2u8 {
+                                has_content = true
+                                states.push(2u8)
+                            } else if st == 1u8 {
+                                states.push(1u8)
+                            } else {
+                                states.push(0u8)
+                            }
+                        } else {
+                            push_issue(mut issues, .Error, "structure", "$path.$key[$midx]", "Expected primitive metadata object or null placeholder")
+                            states.push(0u8)
+                        }
+                        midx += 1u64
+                    }
+                    if midx == 0u64 {
+                        push_issue(mut issues, .Error, "structure", "$path.$key", "FHIR R4 JSON arrays cannot be empty")
+                    } else if obj_count == 0u64 {
+                        push_issue(mut issues, .Error, "structure", "$path.$key", "Primitive metadata array must contain at least one object")
+                    }
+                    meta_array_keys.push(base_key)
+                    meta_array_states.push(states)
+                } else {
+                    push_issue(mut issues, .Error, "structure", "$path.$key", "Expected primitive metadata object or array")
+                }
+            } else {
+                let vkind = f.value.kind()?
+                match vkind {
+                    .Null => {
+                        push_issue(mut issues, .Error, "structure", "$path.$key", "FHIR R4 JSON properties cannot be null")
+                    }
+                    .Str => {
+                        if f.value.as_str()?.is_empty() {
+                            push_issue(mut issues, .Error, "structure", "$path.$key", "FHIR R4 JSON strings cannot be empty")
+                        } else {
+                            has_content = true
+                            let _ = val_scalars.insert(key.clone())
+                        }
+                    }
+                    .Object => {
+                        if validate_complex_extension_object(f.value, "$path.$key", true, mut issues)? {
+                            has_content = true
+                        }
+                    }
+                    .Array => {
+                        let states: Vec<u8> = []
+                        let aiter = f.value
+                        let aidx: u64 = 0u64
+                        loop {
+                            let .Some(aelem) = aiter.next_elem()? else { break () }
+                            let ekind = aelem.kind()?
+                            match ekind {
+                                .Null => {
+                                    states.push(0u8)
+                                }
+                                .Str => {
+                                    if aelem.as_str()?.is_empty() {
+                                        push_issue(mut issues, .Error, "structure", "$path.$key[$aidx]", "FHIR R4 JSON strings cannot be empty")
+                                        states.push(0u8)
+                                    } else {
+                                        has_content = true
+                                        states.push(1u8)
+                                    }
+                                }
+                                .Object => {
+                                    if validate_complex_extension_object(aelem, "$path.$key[$aidx]", true, mut issues)? {
+                                        has_content = true
+                                    }
+                                    states.push(2u8)
+                                }
+                                .Array => {
+                                    push_issue(mut issues, .Error, "structure", "$path.$key[$aidx]", "Nested JSON arrays are not permitted in FHIR R4")
+                                    states.push(0u8)
+                                }
+                                _ => {
+                                    has_content = true
+                                    states.push(1u8)
+                                }
+                            }
+                            aidx += 1u64
+                        }
+                        if aidx == 0u64 {
+                            push_issue(mut issues, .Error, "structure", "$path.$key", "FHIR R4 JSON arrays cannot be empty")
+                        }
+                        val_array_keys.push(key.clone())
+                        val_array_states.push(states)
+                    }
+                    _ => {
+                        // false and zero are valid primitive values.
+                        has_content = true
+                        let _ = val_scalars.insert(key.clone())
+                    }
+                }
+            }
+        }
+    }
+    // Scalar id-only metadata (_field: {"id":"..."}) must pair with a valid non-null <field> value.
+    let si: u64 = 0u64
+    while si < meta_id_only_scalars.len() {
+        let mk = meta_id_only_scalars[si]
+        if !val_scalars.contains(mk) {
+            push_issue(mut issues, .Error, "required", "$path._$mk", "Primitive id-only metadata '_$mk' requires a matching '$mk' value (ele-1)")
+        }
+        si += 1u64
+    }
+    // Validate value arrays vs matching _field metadata arrays (length, element kind, no double-null, no id-only on null).
+    let ai: u64 = 0u64
+    while ai < val_array_keys.len() {
+        let ak = val_array_keys[ai]
+        let vs = val_array_states[ai].view_of()
+        let has_null: bool = false
+        let has_obj: bool = false
+        let vi: u64 = 0u64
+        while vi < vs.len() {
+            if vs[vi] == 0u8 { has_null = true }
+            if vs[vi] == 2u8 { has_obj = true }
+            vi += 1u64
+        }
+        let m_pos: i64 = -1i64
+        let mi: u64 = 0u64
+        while mi < meta_array_keys.len() {
+            if meta_array_keys[mi] == ak {
+                m_pos = mi.to_i64()
+                break
+            }
+            mi += 1u64
+        }
+        if has_obj && has_null {
+            push_issue(mut issues, .Error, "structure", "$path.$ak", "Complex object array '$ak' cannot contain null elements")
+        }
+        if m_pos >= 0i64 {
+            let ms = meta_array_states[m_pos.to_u64()].view_of()
+            if has_obj {
+                push_issue(mut issues, .Error, "structure", "$path._$ak", "Primitive metadata array '_$ak' cannot pair with object array '$ak'")
+            } else if vs.len() != ms.len() {
+                push_issue(mut issues, .Error, "structure", "$path._$ak", "Primitive array '$ak' and metadata array '_$ak' must have matching lengths")
+            } else {
+                let idx: u64 = 0u64
+                while idx < vs.len() {
+                    if vs[idx] == 0u8 && ms[idx] == 0u8 {
+                        push_issue(mut issues, .Error, "structure", "$path.$ak[$idx]", "Both '$ak[$idx]' and '_$ak[$idx]' cannot be null")
+                    } else if vs[idx] == 0u8 && ms[idx] == 1u8 {
+                        push_issue(mut issues, .Error, "required", "$path._$ak[$idx]", "Primitive metadata '_$ak[$idx]' with only id requires a non-null '$ak[$idx]' value (ele-1)")
+                    }
+                    idx += 1u64
+                }
+            }
+        } else if has_null && !has_obj {
+            push_issue(mut issues, .Error, "structure", "$path.$ak", "Null element in FHIR R4 primitive array requires matching '_$ak' metadata array")
+        }
+        ai += 1u64
+    }
+    // Check orphan _field metadata arrays (no matching <field> value array): reject id-only entries.
+    let oi: u64 = 0u64
+    while oi < meta_array_keys.len() {
+        let mk = meta_array_keys[oi]
+        let found_val: bool = false
+        let vi: u64 = 0u64
+        while vi < val_array_keys.len() {
+            if val_array_keys[vi] == mk {
+                found_val = true
+                break
+            }
+            vi += 1u64
+        }
+        if !found_val {
+            let ms = meta_array_states[oi].view_of()
+            let idx: u64 = 0u64
+            while idx < ms.len() {
+                if ms[idx] == 1u8 {
+                    push_issue(mut issues, .Error, "required", "$path._$mk[$idx]", "Primitive id-only metadata '_$mk[$idx]' requires a matching '$mk' value (ele-1)")
+                }
+                idx += 1u64
+            }
+        }
+        oi += 1u64
+    }
+    if emit_empty_err && !has_content {
+        push_issue(mut issues, .Error, "structure", path, "Expected non-empty R4 complex element")
+    }
+    has_content
+}
+
 // Check the immediate shape/content of the chosen datatype, not its full
 // datatype invariants or its extension-specific StructureDefinition.
 priv fn extension_value_has_content(
@@ -364,33 +668,7 @@ priv fn extension_value_has_content(
         return !c.as_str()?.is_empty()
     }
     if expected == .Object {
-        let has_content: bool = false
-        let iter = c
-        loop {
-            let .Some(f) = iter.next_field()? else { break () }
-            if f.key_eq("id") {
-                continue
-            }
-            if f.key_eq("extension") {
-                if validate_extension_array(f.value, "$path.extension", false, mut issues)? {
-                    has_content = true
-                }
-            } else {
-                let value = f.value
-                let kind = value.kind()?
-                let nonempty = match kind {
-                    .Null => false
-                    .Str => !value.as_str()?.is_empty()
-                    .Array => value.next_elem()?.is_some()
-                    .Object => value.next_field()?.is_some()
-                    _ => true
-                }
-                if nonempty {
-                    has_content = true
-                }
-            }
-        }
-        return has_content
+        return validate_complex_extension_object(c, path, false, mut issues)?
     }
     // false and zero are valid primitive values.
     true
@@ -403,31 +681,7 @@ priv fn validate_extension_value_metadata(
     path: str,
     mut issues: Vec<ValidationIssue>,
 ) -> bool fails { std.json.Bad } {
-    if c.kind()? != .Object {
-        push_issue(mut issues, .Error, "structure", path, "Expected primitive value metadata object")
-        return false
-    }
-    let has_id: bool = false
-    let has_extension: bool = false
-    let iter = c
-    loop {
-        let .Some(f) = iter.next_field()? else { break () }
-        if f.key_eq("id") {
-            if f.value.kind()? == .Str && !f.value.as_str()?.is_empty() {
-                has_id = true
-            } else {
-                push_issue(mut issues, .Error, "structure", "$path.id", "Expected non-empty primitive id")
-            }
-        } else if f.key_eq("extension") {
-            if validate_extension_array(f.value, "$path.extension", false, mut issues)? {
-                has_extension = true
-            }
-        }
-    }
-    if !has_id && !has_extension {
-        push_issue(mut issues, .Error, "required", path, "Primitive value metadata must have id or extension")
-    }
-    has_extension
+    validate_extension_value_metadata_state(c, path, mut issues)? == 2u8
 }
 
 // Return true only for a structurally usable extension; every failure emits
@@ -443,6 +697,7 @@ priv fn validate_extension_entry(
         return false
     }
     let issue_start = issues.len()
+    let seen_id: bool = false
     let seen_url: bool = false
     let seen_children: bool = false
     let value_key: str = ""
@@ -452,7 +707,15 @@ priv fn validate_extension_entry(
     let iter = c
     loop {
         let .Some(f) = iter.next_field()? else { break () }
-        if f.key_eq("url") {
+        if f.key_eq("id") {
+            if seen_id {
+                push_issue(mut issues, .Error, "structure", "$path.id", "Duplicate Extension.id")
+            }
+            seen_id = true
+            if f.value.kind()? != .Str || f.value.as_str()?.is_empty() {
+                push_issue(mut issues, .Error, "structure", "$path.id", "Expected non-empty Extension.id string")
+            }
+        } else if f.key_eq("url") {
             if seen_url {
                 push_issue(mut issues, .Error, "structure", "$path.url", "Duplicate Extension.url")
             }
