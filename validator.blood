@@ -297,6 +297,249 @@ priv fn validate_meta_cursor(
     }
 }
 
+// FHIR R4 Extension.url: a canonical absolute URL, or a relative name for a
+// child of a complex extension. This is a structural check, not URL resolution.
+priv fn is_extension_url(url: str, child: bool) -> bool {
+    let b: [u8] = url
+    if b.is_empty() {
+        return false
+    }
+    let colon: u64 = b.len()
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] <= 32u8 || b[i] == 127u8 {
+            return false
+        }
+        if b[i] == 58u8 && colon == b.len() {
+            colon = i
+        }
+        i += 1u64
+    }
+    if colon == b.len() {
+        return child
+    }
+    // Require a URL scheme and a nonempty location (not a URN).
+    if colon == 0u64 || colon + 3u64 >= b.len() || b[colon + 1u64] != 47u8 || b[colon + 2u64] != 47u8 {
+        return false
+    }
+    if colon == 3u64 && (b[0u64] == 85u8 || b[0u64] == 117u8) && (b[1u64] == 82u8 || b[1u64] == 114u8) && (b[2u64] == 78u8 || b[2u64] == 110u8) {
+        return false
+    }
+    i = 0u64
+    while i < colon {
+        let ch = b[i]
+        let alpha = (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8)
+        if !alpha && !(i > 0u64 && ((ch >= 48u8 && ch <= 57u8) || ch == 43u8 || ch == 45u8 || ch == 46u8)) {
+            return false
+        }
+        i += 1u64
+    }
+    b[colon + 3u64] != 47u8 && b[colon + 3u64] != 63u8 && b[colon + 3u64] != 35u8
+}
+
+// The 50 value[x] choices from FHIR R4 (4.0.1), grouped by JSON kind.
+// Do not accept an arbitrary "value" prefix as a valid choice.
+priv fn extension_value_kind(key: str) -> Option<std.json.Kind> {
+    match key {
+        "valueBoolean" => .Some(.Bool)
+        "valueDecimal" | "valueInteger" | "valuePositiveInt" | "valueUnsignedInt" => .Some(.Number)
+        "valueBase64Binary" | "valueCanonical" | "valueCode" | "valueDate" | "valueDateTime" | "valueId" | "valueInstant" | "valueMarkdown" | "valueOid" | "valueString" | "valueTime" | "valueUri" | "valueUrl" | "valueUuid" => .Some(.Str)
+        "valueAddress" | "valueAge" | "valueAnnotation" | "valueAttachment" | "valueCodeableConcept" | "valueCoding" | "valueContactPoint" | "valueCount" | "valueDistance" | "valueDuration" | "valueHumanName" | "valueIdentifier" | "valueMoney" | "valuePeriod" | "valueQuantity" | "valueRange" | "valueRatio" | "valueReference" | "valueSampledData" | "valueSignature" | "valueTiming" | "valueContactDetail" | "valueContributor" | "valueDataRequirement" | "valueExpression" | "valueParameterDefinition" | "valueRelatedArtifact" | "valueTriggerDefinition" | "valueUsageContext" | "valueDosage" | "valueMeta" => .Some(.Object)
+        _ => .None
+    }
+}
+
+// Check the immediate shape/content of the chosen datatype, not its full
+// datatype invariants or its extension-specific StructureDefinition.
+priv fn extension_value_has_content(
+    c: std.json.Cursor,
+    expected: std.json.Kind,
+    path: str,
+    mut issues: Vec<ValidationIssue>,
+) -> bool fails { std.json.Bad } {
+    if c.kind()? != expected {
+        return false
+    }
+    if expected == .Str {
+        return !c.as_str()?.is_empty()
+    }
+    if expected == .Object {
+        let has_content: bool = false
+        let iter = c
+        loop {
+            let .Some(f) = iter.next_field()? else { break () }
+            if f.key_eq("id") {
+                continue
+            }
+            if f.key_eq("extension") {
+                if validate_extension_array(f.value, "$path.extension", false, mut issues)? {
+                    has_content = true
+                }
+            } else {
+                let value = f.value
+                let kind = value.kind()?
+                let nonempty = match kind {
+                    .Null => false
+                    .Str => !value.as_str()?.is_empty()
+                    .Array => value.next_elem()?.is_some()
+                    .Object => value.next_field()?.is_some()
+                    _ => true
+                }
+                if nonempty {
+                    has_content = true
+                }
+            }
+        }
+        return has_content
+    }
+    // false and zero are valid primitive values.
+    true
+}
+
+// Primitive JSON metadata (_valueX) may accompany a literal or carry the
+// value's extensions without a literal. An id alone cannot supply content.
+priv fn validate_extension_value_metadata(
+    c: std.json.Cursor,
+    path: str,
+    mut issues: Vec<ValidationIssue>,
+) -> bool fails { std.json.Bad } {
+    if c.kind()? != .Object {
+        push_issue(mut issues, .Error, "structure", path, "Expected primitive value metadata object")
+        return false
+    }
+    let has_id: bool = false
+    let has_extension: bool = false
+    let iter = c
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if f.key_eq("id") {
+            if f.value.kind()? == .Str && !f.value.as_str()?.is_empty() {
+                has_id = true
+            } else {
+                push_issue(mut issues, .Error, "structure", "$path.id", "Expected non-empty primitive id")
+            }
+        } else if f.key_eq("extension") {
+            if validate_extension_array(f.value, "$path.extension", false, mut issues)? {
+                has_extension = true
+            }
+        }
+    }
+    if !has_id && !has_extension {
+        push_issue(mut issues, .Error, "required", path, "Primitive value metadata must have id or extension")
+    }
+    has_extension
+}
+
+// Return true only for a structurally usable extension; every failure emits
+// an Error, even when another extension or coding/text supplies concept content.
+priv fn validate_extension_entry(
+    c: std.json.Cursor,
+    path: str,
+    child: bool,
+    mut issues: Vec<ValidationIssue>,
+) -> bool fails { std.json.Bad } {
+    if c.kind()? != .Object {
+        push_issue(mut issues, .Error, "structure", path, "Expected Extension object")
+        return false
+    }
+    let issue_start = issues.len()
+    let seen_url: bool = false
+    let seen_children: bool = false
+    let value_key: str = ""
+    let meta_key: str = ""
+    let has_value: bool = false
+    let has_meta_content: bool = false
+    let iter = c
+    loop {
+        let .Some(f) = iter.next_field()? else { break () }
+        if f.key_eq("url") {
+            if seen_url {
+                push_issue(mut issues, .Error, "structure", "$path.url", "Duplicate Extension.url")
+            }
+            seen_url = true
+            if f.value.kind()? != .Str || !is_extension_url(f.value.as_str()?, child) {
+                push_issue(mut issues, .Error, "value", "$path.url", "Expected non-empty Extension URL (absolute except for complex child extensions)")
+            }
+        } else if f.key_eq("extension") {
+            if seen_children {
+                push_issue(mut issues, .Error, "structure", "$path.extension", "Duplicate Extension.extension")
+            }
+            seen_children = true
+            let _ = validate_extension_array(f.value, "$path.extension", true, mut issues)?
+        } else {
+            let key = f.key_str()?
+            if key.starts_with("value") {
+                if !value_key.is_empty() {
+                    push_issue(mut issues, .Error, "structure", path, "Extension permits only one value[x]")
+                }
+                value_key = key.clone()
+                if extension_value_kind(key) is .Some(expected) {
+                    has_value = extension_value_has_content(f.value, expected, "$path.$key", mut issues)?
+                    if !has_value {
+                        push_issue(mut issues, .Error, "structure", "$path.$key", "Expected non-empty R4 extension value of declared JSON kind")
+                    }
+                } else {
+                    push_issue(mut issues, .Error, "structure", "$path.$key", "Unknown R4 Extension.value[x] choice")
+                }
+            } else if key.starts_with("_value") {
+                if !meta_key.is_empty() {
+                    push_issue(mut issues, .Error, "structure", path, "Extension permits only one value[x] metadata property")
+                }
+                meta_key = key.clone()
+                let base_key = key[1u64..key.len()]
+                if extension_value_kind(base_key) is .Some(expected) && expected != .Object {
+                    has_meta_content = validate_extension_value_metadata(f.value, "$path.$key", mut issues)?
+                } else {
+                    push_issue(mut issues, .Error, "structure", "$path.$key", "Expected metadata for a primitive R4 Extension.value[x]")
+                }
+            }
+        }
+    }
+    if !seen_url {
+        push_issue(mut issues, .Error, "required", "$path.url", "Extension.url is required")
+    }
+    let seen_value = !value_key.is_empty() || !meta_key.is_empty()
+    if seen_children == seen_value {
+        push_issue(mut issues, .Error, "invariant", path, "Extension requires either extension or value[x], not both (ext-1)")
+    }
+    if !value_key.is_empty() && !meta_key.is_empty() && meta_key != "_$value_key" {
+        push_issue(mut issues, .Error, "structure", path, "Extension value[x] and primitive metadata must describe the same choice")
+    }
+    if seen_value && !has_value && !has_meta_content {
+        push_issue(mut issues, .Error, "required", path, "Extension.value[x] must have content (ele-1)")
+    }
+    issues.len() == issue_start
+}
+
+// Single cursor walk of the array; retain at least one valid entry, while
+// reporting every malformed sibling. Recursion is bounded by the existing
+// MAX_JSON_DEPTH preflight for the input document.
+priv fn validate_extension_array(
+    c: std.json.Cursor,
+    path: str,
+    child: bool,
+    mut issues: Vec<ValidationIssue>,
+) -> bool fails { std.json.Bad } {
+    if c.kind()? != .Array {
+        push_issue(mut issues, .Error, "structure", path, "Expected extension array")
+        return false
+    }
+    let has_valid: bool = false
+    let idx: u64 = 0u64
+    let iter = c
+    loop {
+        let .Some(elem) = iter.next_elem()? else { break () }
+        if validate_extension_entry(elem, "$path[$idx]", child, mut issues)? {
+            has_valid = true
+        }
+        idx += 1u64
+    }
+    if idx == 0u64 {
+        push_issue(mut issues, .Error, "structure", path, "Extension array cannot be empty")
+    }
+    has_valid
+}
+
 /// Single-pass CodeableConcept validator (zero quadratic field rescans).
 priv fn validate_codeable_concept(
     c: std.json.Cursor,
@@ -320,13 +563,8 @@ priv fn validate_codeable_concept(
                 }
             }
         } else if f.key_eq("extension") {
-            if f.value.kind()? != .Array {
-                push_issue(mut issues, .Error, "structure", "$path.extension", "Expected extension array")
-            } else {
-                let exiter = f.value
-                if exiter.next_elem()?.is_some() {
-                    has_extension = true
-                }
+            if validate_extension_array(f.value, "$path.extension", false, mut issues)? {
+                has_extension = true
             }
         } else if f.key_eq("coding") {
             if f.value.kind()? != .Array {
@@ -396,7 +634,7 @@ priv fn validate_codeable_concept(
             .Error,
             "required",
             "$path.coding",
-            "CodeableConcept requires at least one coding entry, non-empty text, or extension",
+            "CodeableConcept requires at least one coding entry, non-empty text, or structurally valid extension",
         )
     }
 }
